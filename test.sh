@@ -86,7 +86,7 @@ source_helpers() {
   # Override functions that would exit or require gh
   eval "$(sed '
     s/^main "\$@"$/# main "$@"/
-    s/^  if ! command -v gh/  if false \&\& command -v gh/
+    s/^  if ! type -P gh/  if false \&\& type -P gh/
     s/^  if ! command -v jq/  if false \&\& command -v jq/
     s/^  if ! gh auth status/  if false \&\& gh auth status/
   ' "$SCRIPT_PATH")"
@@ -1171,6 +1171,224 @@ WORKFLOW_STATUS_TARGET="" WORKFLOW_STATUS_ALL_BRANCHES=false WORKFLOW_STATUS_INC
 WORKFLOW_STATUS_FAILED=false WORKFLOW_STATUS_EXIT_CODE=false WORKFLOW_STATUS_INCLUDE_DYNAMIC=false
 
 echo ""
+# ── 20. Commands end to end, against a fake gh ──────────────────────────────
+# The whole script runs with a fake `gh` first in PATH: canned answers, every
+# write logged, nothing leaves the machine.
+echo -e "${BOLD}20. commands against a fake gh${NC}"
+
+E2E=$(mktemp -d)
+mkdir -p "$E2E/bin" "$E2E/data" "$E2E/work"
+cat > "$E2E/bin/gh" <<'FAKE_GH'
+#!/usr/bin/env bash
+# Answers GET from $E2E/data/<path with _>.json, cut to per_page unless
+# --paginate; logs every write in $E2E/log. Like gh, prints the error body on
+# stdout. E2E_FAIL (regex on "METHOD path" or the command) answers E2E_ERROR.
+fail() { printf '{"message":"%s"}' "${1%% (*}"; echo "gh: $1" >&2; exit 1; }
+broken() { [ -n "${E2E_FAIL:-}" ] && [[ "$1" =~ $E2E_FAIL ]]; }
+slice() { jq -c --argjson n "$2" 'if type == "array" then .[:$n]
+  else with_entries(if (.value | type) == "array" then .value |= .[:$n] else . end) end' "$1"; }
+answer() { if [ -n "$1" ]; then jq -r "$1"; else cat; fi; }
+[ "$1" = auth ] && { echo token; exit 0; }
+if [ "$1" = api ]; then
+  shift; method="" path="" jq="" n=30 all=false fields=false headers=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -X|--method) method="$2"; shift 2 ;;
+      -q|--jq) jq="$2"; shift 2 ;;
+      -f|-F) fields=true; shift 2 ;;
+      --input) fields=true; cat >/dev/null; shift 2 ;;
+      -H) shift 2 ;;
+      --paginate) all=true; shift ;;
+      -i) headers=true; shift ;;
+      -*) shift ;;
+      *) path="${1#/}"; shift ;;
+    esac
+  done
+  if [ -z "$method" ]; then
+    if $fields; then method=POST; else method=GET; fi
+  fi
+  broken "$method $path" && fail "${E2E_ERROR:-Server Error (HTTP 502)}"
+  $headers && { echo "X-Oauth-Scopes: repo, delete_repo, read:packages, delete:packages"; exit 0; }
+  if [ "$path" = graphql ]; then answer "$jq" < "$E2E/data/graphql.json"; exit; fi
+  if [ "$method" != GET ]; then echo "$method $path" >> "$E2E/log"; exit 0; fi
+  file="${path%%\?*}"; file="$E2E/data/${file//\//_}.json"
+  [ -f "$file" ] || fail "Not Found (HTTP 404)"
+  [[ "$path" =~ per_page=([0-9]+) ]] && n="${BASH_REMATCH[1]}"
+  $all && n=100000
+  slice "$file" "$n" | answer "$jq"
+  exit
+fi
+broken "$1 $2" && { echo "gh: Server Error (HTTP 502)" >&2; exit 1; }
+case "$1 $2" in
+  "repo list"|"pr list"|"issue list")
+    file="$E2E/data/$1_$2.json" jq="" n=30
+    while [ $# -gt 0 ]; do
+      case "$1" in --limit) n="$2" ;; -q|--jq) jq="$2" ;; esac
+      shift
+    done
+    slice "$file" "$n" | answer "$jq" ;;
+  *) echo "$*" >> "$E2E/log" ;;
+esac
+FAKE_GH
+chmod +x "$E2E/bin/gh"
+
+old="2020-01-01T00:00:00Z"
+echo '{"login":"me"}' > "$E2E/data/user.json"
+jq -n --arg d "$old" '[range(2) | {nameWithOwner: "me/r\(.)", name: "r\(.)", pushedAt: $d, isArchived: false, description: "d",
+  licenseInfo: {spdxId: "MIT", name: "MIT"}, primaryLanguage: {name: "Go"}, repositoryTopics: [{name: "t"}],
+  defaultBranchRef: {name: "main"}}]' > "$E2E/data/repo_list.json"
+jq -n --arg d "$old" '[{number: 1, headRefName: "develop", isCrossRepository: true}, {number: 2, headRefName: "topic", isCrossRepository: false}]
+  | map(. + {title: "t", updatedAt: $d, isDraft: false})' > "$E2E/data/pr_list.json"
+jq -n --arg d "$old" '[range(250) | {number: (. + 1), title: "t", updatedAt: $d}]' > "$E2E/data/issue_list.json"
+echo '[{"name":"bug","color":"f00","description":""},{"name":"docs","color":"0f0","description":""}]' > "$E2E/data/repos_me_r0_labels.json"
+jq -n --arg d "$old" '[{name: "app", package_type: "container", visibility: "public", created_at: $d, updated_at: $d}]' > "$E2E/data/users_me_packages.json"
+jq -n '[range(130) | {id: ., name: "v\(.)", created_at: "2020-01-01T00:\(. / 60 | floor | tostring | if length < 2 then "0" + . else . end):\(. % 60 | tostring | if length < 2 then "0" + . else . end)Z"}]' \
+  > "$E2E/data/users_me_packages_container_app_versions.json"
+for r in r0 r1; do
+  k="$E2E/data/repos_me_${r}"
+  jq -n --arg r "$r" '{full_name: "me/\($r)", default_branch: "main"}' > "$k.json"
+  jq -n '{total_count: 45, secrets: [range(45) | {name: "S\(.)"}]}' > "${k}_actions_secrets.json"
+  echo '{"total_count":0,"variables":[]}' > "${k}_actions_variables.json"
+  jq -n '[range(40) | {active: true, config: {url: "https://x"}, events: ["push"], last_response: {code: 200}}]' > "${k}_hooks.json"
+  jq -n '[range(120) | {login: "u\(.)", role_name: "read"}]' > "${k}_collaborators.json"
+  jq -n '[range(120) | {security_vulnerability: {severity: "high", package: {name: "p"}}}]' > "${k}_dependabot_alerts.json"
+  jq -n --arg d "$old" '[range(130) | {id: ., tag_name: "v\(.)", prerelease: false, created_at: $d}]' > "${k}_releases.json"
+  echo '{"required_pull_request_reviews":{"required_approving_review_count":6}}' > "${k}_branches_main_protection.json"
+  echo '{"name":"README.md"}' > "${k}_readme.json"
+done
+echo "a/b" > "$E2E/work/stars.txt"
+echo "abc123" > "$E2E/work/gists.txt"
+echo "container/app" > "$E2E/work/packages.txt"
+echo "someone" > "$E2E/work/follows.txt"
+
+# e2e <args...> — sets output, rc and writes (number of writes sent).
+e2e() {
+  : > "$E2E/log"
+  output=$(cd "$E2E/work" && E2E="$E2E" PATH="$E2E/bin:$PATH" GH_RETRY_SLEEP=0 GH_RETRY_MAX=2 NO_COLOR=1 \
+    bash "$SCRIPT_PATH" "$@" 2>&1 </dev/null) && rc=0 || rc=$?
+  writes=$(count_lines "$E2E/log")
+}
+
+# --dry-run writes nothing, whatever the route to the deletion.
+while IFS= read -r args; do
+  # shellcheck disable=SC2086
+  e2e $args --dry-run
+  assert_eq "dry run writes nothing: ${args}" "0 writes, exit 0" "${writes} writes, exit ${rc}"
+done <<'DRY_RUNS'
+unstar --from stars.txt
+gist --from gists.txt
+packages --from packages.txt
+follow-audit --from follows.txt
+archive-repos
+bulk-topic --add x
+sync-labels --from me/r0 --user me
+rename-default-branch --from main --to trunk
+dependabot-enable
+release-cleanup --user me
+stale-issues --user me --close --comment bye
+pr-cleanup --user me --close --comment bye
+pr-cleanup --user me --close --delete-branch
+bulk-settings --user me --disable-wiki
+cleanup-packages --user me --type container
+repo-template --from me/r0 --sync-settings --sync-labels --sync-protection
+branch-protection --enforce
+DRY_RUNS
+
+# Without --yes and without a terminal answer, nothing is written either.
+for args in "unstar --from stars.txt" "gist --from gists.txt" "packages --from packages.txt" "follow-audit --from follows.txt" \
+            "release-cleanup --user me" "cleanup-packages --user me --type container"; do
+  # shellcheck disable=SC2086
+  e2e $args
+  assert_eq "no answer to the prompt writes nothing: ${args}" "0" "$writes"
+done
+
+# gh() is the backstop: no write leaves under --dry-run.
+for args in "api --method DELETE x" "api -X PUT x" "api x -f a=b" "repo delete a/b --yes" "pr merge 1" "issue close 1"; do
+  # shellcheck disable=SC2086
+  gh_is_write $args && rc=0 || rc=1
+  assert_exit_code "gh_is_write: ${args}" 0 $rc
+done
+for args in "api x" "api -X GET x -f a=b" "api graphql -f query=q" "repo list me" "pr list" "auth status"; do
+  # shellcheck disable=SC2086
+  gh_is_write $args && rc=0 || rc=1
+  assert_exit_code "gh_is_write is false: ${args}" 1 $rc
+done
+
+# Pagination: every page counts.
+e2e secret-audit;                              assert_match "secret-audit reads every page" "Total secrets: +90" "$output"
+e2e webhook-audit;                             assert_match "webhook-audit reads every page" "Total webhooks: +80" "$output"
+e2e vulnerability-check;                       assert_match "vulnerability-check reads every page" "High: +240" "$output"
+e2e collaborator-audit --org me;               assert_match "collaborator-audit reads every page" "Total collaborators: +240" "$output"
+e2e release-cleanup --repo me/r0 --keep 5 -y;  assert_eq "release-cleanup deletes past the first page" "125" "$writes"
+e2e stale-issues --repo me/r0 --type issue --close -y
+assert_eq "stale-issues closes past 200 issues" "250" "$writes"
+e2e cleanup-packages --user me --type container --keep 5 -y
+assert_eq "cleanup-packages keeps the newest versions" "125 deleted, v125 kept" \
+  "${writes} deleted, $(grep -q 'versions/125$' "$E2E/log" && echo v125 deleted || echo v125 kept)"
+
+# An API error is never an empty list, and never a green light to write.
+export E2E_FAIL='GET repos/me/r1/'
+for args in secret-audit webhook-audit vulnerability-check "collaborator-audit --org me" repo-audit branch-protection \
+            "release-cleanup --user me --dry-run" "dependabot-enable --dry-run"; do
+  # shellcheck disable=SC2086
+  e2e $args
+  assert_match "an unreadable repo is reported: ${args}" "Skipped: 1" "$output"
+done
+e2e branch-protection --enforce -y
+assert_eq "branch-protection leaves an unreadable repo alone" "0" "$(grep -c me/r1 "$E2E/log" || true)"
+e2e dependabot-enable -y
+assert_eq "dependabot-enable leaves an unreadable repo alone" "PUT repos/me/r0/contents/.github/dependabot.yml" "$(cat "$E2E/log")"
+E2E_FAIL='^(pr|issue) list|versions|search/|^repo list'
+for args in "stale-issues --repo me/r0" "pr-cleanup --repo me/r0" "cleanup-packages --user me --type container --dry-run"; do
+  # shellcheck disable=SC2086
+  e2e $args
+  assert_match "a failed listing is reported: ${args}" "Skipped: [12]" "$output"
+done
+e2e activity-report --format json
+assert_eq "activity-report fails instead of reporting zeros" "1" "$rc"
+assert_match "activity-report says why" "Error: activity-report" "$output"
+unset E2E_FAIL
+mv "$E2E/data/repos_me_r1_branches_main_protection.json" "$E2E/work/"
+E2E_FAIL='r1/branches/main/protection' E2E_ERROR='Branch not protected (HTTP 404)'; export E2E_FAIL E2E_ERROR
+e2e branch-protection --enforce --dry-run
+assert_match "branch-protection still finds an unprotected branch" "WOULD PROTECT me/r1" "$output"
+unset E2E_FAIL E2E_ERROR
+
+# A quiet run goes through every repository.
+cp "$E2E/data/repos_me_r0_labels.json" "$E2E/data/repos_me_other_labels.json"
+e2e sync-labels --from me/other --user me -y
+assert_eq "sync-labels reaches every repository" "4 writes, exit 0" "${writes} writes, exit ${rc}"
+e2e pr-cleanup --user me --close --dry-run
+assert_match "pr-cleanup reaches every repository" "me/r1.*DRY RUN" "$output"
+E2E_FAIL='^issue comment'; export E2E_FAIL
+e2e stale-issues --user me --type issue --close --comment bye -y
+assert_eq "a refused comment does not stop stale-issues" "500 closed, exit 0" "${writes} closed, exit ${rc}"
+unset E2E_FAIL
+
+# The head branch of a fork's PR may share its name with a branch of the
+# target repository: that one is not the PR's to delete.
+e2e pr-cleanup --repo me/r0 --close --delete-branch -y
+assert_eq "pr-cleanup deletes only branches of the repository itself" "DELETE repos/me/r0/git/refs/heads/topic" \
+  "$(grep DELETE "$E2E/log")"
+
+# Empty fields keep their column: a fork whose upstream is gone has three.
+jq -n --arg d "$old" '{data: {repositoryOwner: {repositories: {totalCount: 1, pageInfo: {hasNextPage: false}, nodes: [
+  {nameWithOwner: "me/orphan", isArchived: false, isLocked: false, isEmpty: false, diskUsage: 1, stargazerCount: 0, forkCount: 0,
+   watchers: {totalCount: 0}, pushedAt: $d, createdAt: $d, defaultBranchRef: {name: "main", target: {oid: "abc"}}, parent: null}]}}}}' \
+  > "$E2E/data/graphql.json"
+e2e cleanup-forks --dry-run --verbose
+assert_match "cleanup-forks recognizes an orphan" "orphan: upstream unavailable" "$output"
+e2e sync-forks
+assert_match "sync-forks skips a fork without upstream" "me/orphan .no upstream" "$output"
+assert_eq "sync-forks writes nothing for it" "0" "$writes"
+jq -n '{full_name: "me/fork", default_branch: "trunk", archived: false, parent: {full_name: "up/fork", default_branch: "main"}}' \
+  > "$E2E/data/repos_me_fork.json"
+e2e sync-forks --repo me/fork --dry-run
+assert_match "sync-forks --repo reads the default branch" "WOULD SYNC me/fork .trunk <- up/fork" "$output"
+
+rm -rf "$E2E"
+echo ""
+
 # ── 10. Script syntax check ─────────────────────────────────────────────────
 echo -e "${BOLD}10. Script integrity${NC}"
 
@@ -1215,6 +1433,15 @@ while IFS= read -r fn; do
   grep -q "^${fn%_main}_usage()" "$SCRIPT_PATH" || { missing_usage=$((missing_usage + 1)); echo "       no usage for $fn"; }
 done < <(grep -oE 'cmd_[a-z_]+_main' "$SCRIPT_PATH" | sort -u)
 assert_eq "every command has a usage function" "0" "$missing_usage"
+
+# The agent skill lists every command, no other, and stays short.
+SKILL="$(dirname "$SCRIPT_PATH")/skills/github-helpers/SKILL.md"
+assert_eq "SKILL.md lists exactly the dispatched commands" \
+  "$(grep -oE 'cmd_[a-z_]+_main "' "$SCRIPT_PATH" | sed 's/^cmd_//; s/_main "$//' | tr _ - | sort -u)" \
+  "$(sed -nE 's/^\| `([a-z-]+)`.*/\1/p' "$SKILL" | sort -u)"
+assert_eq "SKILL.md stays under 10 KB" "yes" "$([ "$(wc -c < "$SKILL")" -lt 10240 ] && echo yes || echo no)"
+desc_len=$(sed -n 's/^description: //p' "$SKILL" | wc -m | tr -d ' ')
+assert_eq "SKILL.md description stays under 400 characters" "yes" "$([ "$desc_len" -le 401 ] && echo yes || echo "$desc_len")"
 
 # New commands must not install their own EXIT trap: it would replace the
 # global tmp_cleanup one and leak every file allocated through tmp_new.

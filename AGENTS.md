@@ -31,6 +31,9 @@ Defined at the top of `script.sh`. **Use them — do not re-implement.**
 | `parse_size 100MB` / `human_bytes N` | Byte sizes, base 1024 |
 | `count_lines FILE` | Non-blank line count, always one integer |
 | `tmp_new` | Temp file registered with the single global EXIT trap |
+| `gh_list` / `gh_exists` | `gh issue\|pr list` and existence checks that tell an error from an empty answer |
+| `gh` (wrapper) | Refuses every write under `--dry-run`; declare new write commands in `gh_is_write` |
+| `tsv_fields` | TSV to `\x1f`, for rows with empty fields |
 | `skip_init` / `skip_note` / `print_skips` | Degraded-access bookkeeping |
 | `scope_hint "scopes"` | One-shot `gh auth refresh` hint after a 403 |
 | `gh_api_retry` / `gh_api_try` / `gh_paginate` | API access with backoff and skip handling |
@@ -60,6 +63,9 @@ These are binding on new commands and enforced by `test.sh` where possible.
 - `grep -c '.' f || echo 0` prints `0\n0` on an empty file: `grep -c` prints `0` **and** exits 1, so the fallback fires too. Use `count_lines`.
 - `local a="$1" b="${a}/x"` trips `set -u`: bash declares every name in a `local` list before evaluating any assignment, so `$a` is still unset. Split into two statements.
 - `VAR=$(f)` where `f` sets globals silently discards them — command substitution is a subshell. Return through a global instead (see `cmd_cleanup_forks_build_batch_query`).
+- `IFS=$'\t' read` merges the tabs around an empty field, so every later column moves left. Pipe the TSV through `tsv_fields` and read with `IFS=$'\x1f'`.
+- `$FLAG && action` as the last statement of a function or loop body returns 1 when the flag is off, and `set -e` ends the script without a word. Use `if`.
+- `gh api` prints the error body on stdout: never `|| echo "[]"`. Read lists with `gh_paginate`, or `gh_list` for `gh issue|pr list`.
 - `[...] | index(.field)` in jq evaluates `.field` against the *array*, not the object. Bind it first: `.field as $x | [...] | index($x)`.
 - `${BOOL:+value}` fires when `BOOL` holds the string `"false"`, which is non-empty. Use `$BOOL && x=value`.
 - `awk` follows `LC_NUMERIC`, so `printf "%.1f"` emits a comma under a French locale. Prefix with `LC_ALL=C`.
@@ -85,7 +91,7 @@ These are binding on new commands and enforced by `test.sh` where possible.
 
 ## Testing
 
-`test.sh` holds the unit tests (328 of them, all offline). It sources `script.sh` with `main "$@"` and the preflight checks neutralised by `sed`, then calls functions in-process. CI runs it plus a `--help` smoke test per command.
+`test.sh` holds the unit tests (all offline). It sources `script.sh` with `main "$@"` and the preflight checks neutralised by `sed`, then calls functions in-process. Suite 20 runs whole commands against a fake `gh`: use it for anything that writes, pages or can fail. CI runs it plus a `--help` smoke test per command.
 
 Suite 10 is a set of grep-based invariants over the whole script: `bash -n`, `need_arg` on every `shift 2`, no lowercase locals in traps, no raw `read -rp`, a single `gh repo delete` call site, ISO date arithmetic only in `cutoff_date`, a usage function per command, and a pinned EXIT-trap count.
 

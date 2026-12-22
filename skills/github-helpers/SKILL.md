@@ -1,6 +1,6 @@
 ---
 name: github-helpers
-description: Drive the github-helpers CLI to maintain a GitHub account or organization in bulk — download or back up every repo (public and private) locally, clean up stars, forks, branches, releases, packages, caches, artifacts, workflow runs, gists, notifications and invitations, audit repos, CI, secrets, licenses, vulnerabilities, branch protection, webhooks, collaborators and orgs, and apply bulk changes (topics, labels, settings, default branch, Dependabot, mirroring, merging dependency PRs). Use when the user wants to do something across many GitHub repos at once, or asks for a GitHub cleanup, audit, backup, or a local copy of their repos in case GitHub goes down.
+description: Bulk maintenance of many GitHub repos with the github-helpers CLI - clean up stars, forks, branches, releases, packages, caches or gists; audit CI, secrets, licenses, webhooks or access; apply topics, labels or settings; merge dependency PRs; back up or download every repo. Use for a GitHub cleanup, audit, backup or bulk change across an account or organization, not for one issue or PR.
 ---
 
 # github-helpers
@@ -35,6 +35,7 @@ for bulk GitHub maintenance. This skill tells you how to run it safely.
   must first run with `--dry-run`. Show the user what would change (count and
   a sample), get an explicit yes, and only then run it for real. Pass `-y`
   only after that yes — it skips the CLI's own confirmation prompt.
+  `sync-forks` has no prompt: it updates the forks at once.
 - **Prefer the review loop** where a command offers it (`unstar`,
   `cleanup-forks`, `cleanup-branches`, `packages`): `--dry-run` writes a list
   file, the user can edit it, then `--from FILE` executes exactly that list.
@@ -42,7 +43,8 @@ for bulk GitHub maintenance. This skill tells you how to run it safely.
   all do — check `--help`) write the payload to stdout and progress to stderr,
   so `github-helpers <cmd> --format json 2>/dev/null | jq …` is safe to parse.
 - **Partial failures are normal.** A 403/404 on one repo is skipped and
-  summarised at the end ("Skipped: N"), not fatal. `backup` and `download`
+  summarised at the end ("Skipped: N"), not fatal. Report those repos as *not
+  checked*: a clean result says nothing about them. `backup` and `download`
   exit `2` when some repos failed; report which ones.
 - **Targeting** is the same everywhere: `--org NAME` / `--user NAME`, a single
   `--repo OWNER/NAME`, and the filters `--archived`, `--not-archived`, `--fork`,
@@ -73,7 +75,8 @@ Cleanup & maintenance:
 | `notifications` (`notifs`) | Triage and bulk-clear the notification inbox |
 | `invite-cleanup` | List, accept or decline pending invitations |
 
-Audit & visibility (read-only):
+Audit & visibility. Read-only, except with `license-check --add`,
+`branch-protection --enforce` and `follow-audit --unfollow`:
 
 | Command | What it does |
 |---|---|

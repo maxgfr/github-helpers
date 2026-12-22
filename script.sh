@@ -57,8 +57,44 @@ need_arg() {
   [ -n "${2:-}" ] || die "$1 requires a value"
 }
 
+# gh_is_write <gh args...> — 0 when the call changes something on GitHub.
+gh_is_write() {
+  case "${2:-}" in
+    delete|archive|edit|close|comment|merge|create|rename|sync) [ "$1" != api ] && return 0 ;;
+  esac
+  [ "${1:-}" = api ] || return 1
+  local method="" fields=false path=""
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -X|--method)                              method="${2:-}"; shift ;;
+      -f|-F|--field|--raw-field|--input)        fields=true; shift ;;
+      -q|--jq|-H|--header|-t|--template|--cache) shift ;;
+      -*) ;;
+      *) path="$1" ;;
+    esac
+    [ $# -gt 0 ] && shift
+  done
+  [ "$path" != graphql ] || return 1   # queries only: this script sends no mutation
+  if [ -n "$method" ]; then
+    [ "$method" != GET ]
+  else
+    $fields                            # gh api switches to POST when given fields
+  fi
+}
+
+# Every gh call goes through here. Commands stop before their writes under
+# --dry-run; this is the backstop for the one that forgets.
+gh() {
+  if $DRY_RUN && gh_is_write "$@"; then
+    echo "dry run: refused gh $*" >&2
+    return 1
+  fi
+  command gh "$@"
+}
+
 preflight_tools() {
-  if ! command -v gh &>/dev/null; then
+  if ! type -P gh &>/dev/null; then
     die "gh CLI is required (https://cli.github.com)"
   fi
   if ! command -v jq &>/dev/null; then
@@ -115,6 +151,11 @@ get_username() {
 warn() {
   echo -e "${YELLOW}Warning: $1${NC}" >&2
 }
+
+# tsv_fields < TSV — turn tabs into \x1f for `IFS=$'\x1f' read`. Tab is IFS
+# whitespace, so read merges the tabs around an empty field and every later
+# column moves left. Use it whenever a column other than the last can be empty.
+tsv_fields() { tr '\t' '\037'; }
 
 # count_lines <file> — number of non-blank lines, always a single integer.
 # `grep -c '.' f || echo 0` is wrong: on an empty file grep prints 0 AND exits
@@ -336,6 +377,33 @@ gh_paginate() {
   local label="$1" path="$2" selector="${3:-.[]}" raw
   raw=$(gh_api_try "$label" "$path" --paginate --jq "$selector") || return 1
   printf '%s' "$raw" | jq -s '.'
+}
+
+# gh_exists <label> <path> — 0 when the path exists, 1 when GitHub answers 404,
+# 2 (recorded as a skip) when the answer is neither: an outage or a refusal is
+# not an absence.
+gh_exists() {
+  local err rc=0
+  err=$(gh_api_retry "$2" --silent 2>&1 >/dev/null) || rc=$?
+  [ "$rc" -eq 0 ] && return 0
+  case "$err" in *"HTTP 404"*) return 1 ;; esac
+  skip_note "$1" "could not be checked"
+  return 2
+}
+
+# gh_list <label> <gh issue|pr list args...> — the JSON list; on failure a skip
+# is recorded and nothing is printed.
+gh_list() {
+  local label="$1"; shift
+  gh "$@" 2>/dev/null || { skip_note "$label" "could not be listed"; return 1; }
+}
+
+# dry_run_stop <what> — ends a --from run under --dry-run, after the list was
+# shown and before anything is asked or sent.
+dry_run_stop() {
+  $DRY_RUN || return 0
+  echo -e "${YELLOW}DRY RUN — $1.${NC}"
+  exit 0
 }
 
 # resolve_repo_list <target> <repo-or-empty> <limit> <label> -> file path
@@ -818,6 +886,7 @@ cmd_unstar_do_unstar() {
   done < "$list_file"
   echo ""
 
+  dry_run_stop "no repos were unstarred"
   if ! confirm "Unstar all $total repos?"; then
     echo "Cancelled."
     exit 0
@@ -899,7 +968,7 @@ cmd_unstar_main() {
 
   local total_fetched=0 matched=0 skipped=0
 
-  while IFS=$'\t' read -r repo pushed_at archived last_commit; do
+  while IFS=$'\x1f' read -r repo pushed_at archived last_commit; do
     [ -z "$repo" ] && continue
     total_fetched=$((total_fetched + 1))
 
@@ -918,7 +987,7 @@ cmd_unstar_main() {
         printf "  ${DIM}✗ %-45s${NC}\n" "$repo"
       fi
     fi
-  done < "$DATAFILE"
+  done < <(tsv_fields < "$DATAFILE")
 
   echo ""
 
@@ -1837,7 +1906,7 @@ cmd_cleanup_forks_main() {
   # `done < file`, never a pipe: a subshell would lose everything written here.
   local nwo parent parent_ref parent_oid fork_ref fork_oid archived locked empty \
         stars forks watchers pushed created disk verdict reason
-  while IFS=$'\t' read -r nwo parent parent_ref parent_oid fork_ref fork_oid \
+  while IFS=$'\x1f' read -r nwo parent parent_ref parent_oid fork_ref fork_oid \
                           archived locked empty stars forks watchers pushed created disk; do
     IFS=$'\t' read -r verdict reason < <(cmd_cleanup_forks_cheap_verdict \
       "$nwo" "$parent" "$archived" "$locked" "$empty" \
@@ -1847,7 +1916,7 @@ cmd_cleanup_forks_main() {
     else
       printf '%s\t%s\t%s\n' "$verdict" "$nwo" "$reason" >> "$class_file"
     fi
-  done < "$meta_file"
+  done < <(tsv_fields < "$meta_file")
 
   # ── Phase 2 (batched GraphQL) ──────────────────────────────────────────────
   local n_probe
@@ -1978,7 +2047,7 @@ cmd_archive_repos_main() {
       --inactive-months)  need_arg "--inactive-months" "${2:-}"; inactive_months="$2"; shift 2 ;;
       --language)         need_arg "--language" "${2:-}"; language="$2"; shift 2 ;;
       --topic)            need_arg "--topic" "${2:-}"; topic="$2"; shift 2 ;;
-      --dry-run)          dry_run=true; shift ;;
+      --dry-run)          dry_run=true; DRY_RUN=true; shift ;;
       -y|--yes)           AUTO_YES=true; shift ;;
       -v|--verbose)       VERBOSE=true; shift ;;
       -h|--help)          cmd_archive_repos_usage ;;
@@ -2137,6 +2206,7 @@ cmd_repo_audit_main() {
   echo -e "Scanning ${BOLD}${total}${NC} repos..."
   echo ""
 
+  skip_init
   local issues_total=0 repos_with_issues=0
 
   echo "$repos_json" | jq -c '.[]' | while IFS= read -r repo; do
@@ -2153,9 +2223,9 @@ cmd_repo_audit_main() {
     [ "$topics" -eq 0 ] && warnings+=("no topics")
 
     # Check README via API
-    local has_readme
-    has_readme=$(gh api "repos/${nwo}/readme" --jq '.name' 2>/dev/null || echo "")
-    [ -z "$has_readme" ] && warnings+=("no README")
+    local readme_rc=0
+    gh_exists "$nwo" "repos/${nwo}/readme" </dev/null || readme_rc=$?
+    [ "$readme_rc" -eq 1 ] && warnings+=("no README")
 
     if [ ${#warnings[@]} -gt 0 ]; then
       repos_with_issues=$((repos_with_issues + 1))
@@ -2170,6 +2240,7 @@ cmd_repo_audit_main() {
 
   echo ""
   echo -e "${BOLD}Audit complete.${NC}"
+  print_skips
 }
 
 # =============================================================================
@@ -2304,7 +2375,7 @@ cmd_bulk_topic_main() {
       --language)  need_arg "--language" "${2:-}"; language="$2"; shift 2 ;;
       --topic)     need_arg "--topic" "${2:-}"; filter_topic="$2"; shift 2 ;;
       --pattern)   need_arg "--pattern" "${2:-}"; pattern="$2"; shift 2 ;;
-      --dry-run)   dry_run=true; shift ;;
+      --dry-run)   dry_run=true; DRY_RUN=true; shift ;;
       -y|--yes)    AUTO_YES=true; shift ;;
       -v|--verbose) VERBOSE=true; shift ;;
       -h|--help)   cmd_bulk_topic_usage ;;
@@ -3615,7 +3686,7 @@ cmd_sync_labels_main() {
       --to)        need_arg "--to" "${2:-}"; to_repo="$2"; to_type="repo"; shift 2 ;;
       --org)       need_arg "--org" "${2:-}"; to_target="$2"; to_type="org"; shift 2 ;;
       --user)      need_arg "--user" "${2:-}"; to_target="$2"; to_type="user"; shift 2 ;;
-      --dry-run)   dry_run=true; shift ;;
+      --dry-run)   dry_run=true; DRY_RUN=true; shift ;;
       -y|--yes)    AUTO_YES=true; shift ;;
       -v|--verbose) VERBOSE=true; shift ;;
       -h|--help)   cmd_sync_labels_usage ;;
@@ -3690,10 +3761,10 @@ cmd_sync_labels_main() {
       encoded_name=$(printf '%s' "$name" | jq -sRr @uri)
       if gh api --method PATCH "repos/${target_nwo}/labels/${encoded_name}" \
         -f color="$color" -f description="$desc" &>/dev/null; then
-        $VERBOSE && echo -e "    ${CYAN}UPDATED${NC} $name"
+        ! $VERBOSE || echo -e "    ${CYAN}UPDATED${NC} $name"
       elif gh api --method POST "repos/${target_nwo}/labels" \
         -f name="$name" -f color="$color" -f description="$desc" &>/dev/null; then
-        $VERBOSE && echo -e "    ${GREEN}CREATED${NC} $name"
+        ! $VERBOSE || echo -e "    ${GREEN}CREATED${NC} $name"
       else
         echo -e "    ${RED}FAILED${NC}  $name"
       fi
@@ -4111,6 +4182,7 @@ cmd_secret_audit_main() {
   fi
   echo ""
 
+  skip_init
   local total_repos=0 repos_with_secrets=0 total_secrets=0 total_variables=0
 
   while IFS= read -r nwo; do
@@ -4119,13 +4191,13 @@ cmd_secret_audit_main() {
 
     # Fetch secrets
     local secrets_json
-    secrets_json=$(gh api "repos/${nwo}/actions/secrets" --jq '.secrets' 2>/dev/null || echo "[]")
+    secrets_json=$(gh_paginate "$nwo secrets" "repos/${nwo}/actions/secrets?per_page=100" '.secrets[]' </dev/null) || continue
     local secret_count
     secret_count=$(echo "$secrets_json" | jq 'length')
 
     # Fetch variables
     local vars_json
-    vars_json=$(gh api "repos/${nwo}/actions/variables" --jq '.variables' 2>/dev/null || echo "[]")
+    vars_json=$(gh_paginate "$nwo variables" "repos/${nwo}/actions/variables?per_page=100" '.variables[]' </dev/null) || vars_json="[]"
     local var_count
     var_count=$(echo "$vars_json" | jq 'length')
 
@@ -4168,6 +4240,7 @@ cmd_secret_audit_main() {
   echo -e "  Repos with secrets: ${BOLD}${repos_with_secrets}${NC}"
   echo -e "  Total secrets:      ${BOLD}${total_secrets}${NC}"
   echo -e "  Total variables:    ${BOLD}${total_variables}${NC}"
+  print_skips
   echo ""
 }
 
@@ -4492,6 +4565,9 @@ cmd_dependabot_enable_main() {
   echo ""
 
   # Check each repo for existing dependabot config
+  skip_init
+  local list_file
+  list_file=$(tmp_new)
   local to_enable=0 already=0 skipped=0
   local -a enable_repos=()
   local -a enable_ecosystems=()
@@ -4502,11 +4578,14 @@ cmd_dependabot_enable_main() {
     lang=$(echo "$repo" | jq -r '.primaryLanguage.name // empty')
 
     # Check if dependabot.yml already exists
-    if gh api "repos/${nwo}/contents/.github/dependabot.yml" &>/dev/null; then
+    local config_rc=0
+    gh_exists "$nwo" "repos/${nwo}/contents/.github/dependabot.yml" </dev/null || config_rc=$?
+    if [ "$config_rc" -eq 0 ]; then
       already=$((already + 1))
       $VERBOSE && echo -e "  ${DIM}SKIP${NC}  ${nwo} ${DIM}(already has dependabot.yml)${NC}"
       continue
     fi
+    [ "$config_rc" -eq 1 ] || continue
 
     # Determine ecosystems
     local -a repo_ecosystems=()
@@ -4538,15 +4617,14 @@ cmd_dependabot_enable_main() {
     echo -e "  ${YELLOW}ENABLE${NC} ${nwo} ${DIM}(${eco_list})${NC}"
 
     # Store for later processing
-    echo "${nwo}|${eco_list}" >> /tmp/gh-dependabot-enable-list.$$
+    echo "${nwo}|${eco_list}" >> "$list_file"
   done < <(echo "$repos_json" | jq -c '.[]')
 
   echo ""
+  print_skips
 
-  local list_file="/tmp/gh-dependabot-enable-list.$$"
-  if [ ! -f "$list_file" ] || [ ! -s "$list_file" ]; then
-    echo -e "${GREEN}All repos already have Dependabot configured. Nothing to do.${NC}"
-    rm -f "$list_file"
+  if [ ! -s "$list_file" ]; then
+    echo -e "${GREEN}Nothing to enable: ${already} repos already have Dependabot configured.${NC}"
     exit 0
   fi
 
@@ -4555,13 +4633,11 @@ cmd_dependabot_enable_main() {
 
   if $DRY_RUN; then
     echo -e "${YELLOW}DRY RUN — no dependabot.yml files were created.${NC}"
-    rm -f "$list_file"
     exit 0
   fi
 
   if ! confirm "Enable Dependabot on ${enable_count} repos?"; then
     echo "Cancelled."
-    rm -f "$list_file"
     exit 0
   fi
 
@@ -4588,10 +4664,8 @@ cmd_dependabot_enable_main() {
     fi
   done < "$list_file"
 
-  rm -f "$list_file"
-
   echo ""
-  echo -e "${GREEN}Done!${NC}"
+  echo -e "${GREEN}Done!${NC} Created: ${BOLD}${success}${NC}, Failed: ${BOLD}${fail}${NC}"
 }
 
 # =============================================================================
@@ -4835,11 +4909,10 @@ cmd_release_cleanup_process_repo() {
 
   $VERBOSE && echo -e "  ${DIM}Fetching releases for ${nwo}...${NC}"
 
-  # Fetch all releases (paginated up to 100)
   local releases_json
-  releases_json=$(gh api "repos/${nwo}/releases?per_page=100" 2>/dev/null) || {
+  releases_json=$(gh_paginate "$nwo" "repos/${nwo}/releases?per_page=100" </dev/null) || {
     echo -e "  ${RED}FAILED${NC}  Could not fetch releases for ${nwo}"
-    return 1
+    return 0
   }
 
   # Sort by created_at desc (API already returns sorted, but be explicit)
@@ -4927,6 +5000,7 @@ cmd_release_cleanup_main() {
   echo ""
 
   # First pass: collect info about what will be deleted
+  skip_init
   local total_to_delete=0
   tmpfile=$(mktemp)
   trap 'rm -f "${tmpfile:-}"' EXIT
@@ -4935,7 +5009,7 @@ cmd_release_cleanup_main() {
     [ -z "$nwo" ] && continue
 
     local releases_json
-    releases_json=$(gh api "repos/${nwo}/releases?per_page=100" 2>/dev/null || echo "[]")
+    releases_json=$(gh_paginate "$nwo" "repos/${nwo}/releases?per_page=100" </dev/null) || continue
     releases_json=$(echo "$releases_json" | jq 'sort_by(.created_at) | reverse')
 
     local target_releases
@@ -4957,6 +5031,7 @@ cmd_release_cleanup_main() {
     fi
   done <<< "$repo_nwos"
 
+  print_skips
   if [ "$total_to_delete" -eq 0 ]; then
     echo -e "${GREEN}No releases to clean up.${NC}"
     exit 0
@@ -5062,6 +5137,7 @@ cmd_vulnerability_check_main() {
   fi
   echo ""
 
+  skip_init
   local total_repos=0 repos_with_vulns=0
   local total_critical=0 total_high=0 total_medium=0 total_low=0
 
@@ -5073,10 +5149,7 @@ cmd_vulnerability_check_main() {
     [ -n "$VULN_CHECK_SEVERITY" ] && query="${query}&severity=${VULN_CHECK_SEVERITY}"
 
     local alerts_json
-    alerts_json=$(gh api "repos/${nwo}/dependabot/alerts?${query}" 2>/dev/null) || {
-      $VERBOSE && echo -e "  ${DIM}${nwo}: alerts not enabled or no access${NC}"
-      continue
-    }
+    alerts_json=$(gh_paginate "$nwo" "repos/${nwo}/dependabot/alerts?${query}" </dev/null) || continue
 
     local alert_count
     alert_count=$(echo "$alerts_json" | jq 'if type == "array" then length else 0 end')
@@ -5131,6 +5204,7 @@ cmd_vulnerability_check_main() {
     echo -e "  Medium:             ${CYAN}${total_medium}${NC}"
     echo -e "  Low:                ${DIM}${total_low}${NC}"
   fi
+  print_skips   # alerts disabled, no access, or an API error: not checked
   echo ""
 }
 
@@ -5230,6 +5304,7 @@ cmd_branch_protection_main() {
   fi
   echo ""
 
+  skip_init
   local total_repos=0 protected=0 unprotected=0
   tmpfile=$(mktemp)
   trap 'rm -f "${tmpfile:-}"' EXIT
@@ -5245,9 +5320,17 @@ cmd_branch_protection_main() {
       continue
     }
 
-    # Check protection
-    local prot_json
-    if prot_json=$(gh api "repos/${nwo}/branches/${default_branch}/protection" 2>/dev/null); then
+    # Check protection. Only GitHub's own "Branch not protected" means there is
+    # none: anything else (outage, missing admin right, private repo on a free
+    # plan) is unknown, and --enforce must not overwrite rules it cannot see.
+    local prot_json prot_rc=0
+    prot_json=$(gh_api_retry "repos/${nwo}/branches/${default_branch}/protection" 2>&1 </dev/null) || prot_rc=$?
+    if [ "$prot_rc" -ne 0 ] && [[ "$prot_json" != *"Branch not protected"* ]]; then
+      skip_note "$nwo" "protection could not be read"
+      echo -e "  ${YELLOW}?${NC} ${BOLD}${nwo}${NC} — protection could not be read, left alone"
+      continue
+    fi
+    if [ "$prot_rc" -eq 0 ]; then
       protected=$((protected + 1))
       if $VERBOSE; then
         local reviews_required force_push_allowed
@@ -5314,6 +5397,7 @@ cmd_branch_protection_main() {
   echo -e "  Repos scanned:    ${BOLD}${total_repos}${NC}"
   echo -e "  Protected:        ${GREEN}${protected}${NC}"
   echo -e "  Unprotected:      ${YELLOW}${unprotected}${NC}"
+  print_skips
   if $DRY_RUN && $BRANCH_PROT_ENFORCE; then
     echo ""
     echo -e "${YELLOW}DRY RUN — no changes were applied.${NC}"
@@ -5390,11 +5474,11 @@ cmd_stale_issues_process_repo() {
 
   # Process issues
   if [ "$STALE_ISSUES_TYPE" = "all" ] || [ "$STALE_ISSUES_TYPE" = "issue" ]; then
-    local -a issue_flags=(--repo "$nwo" --state open --json number,title,updatedAt --limit 200)
+    local -a issue_flags=(--repo "$nwo" --state open --json number,title,updatedAt --limit 10000)
     [ -n "$STALE_ISSUES_LABEL" ] && issue_flags+=(--label "$STALE_ISSUES_LABEL")
 
     local issues_json
-    issues_json=$(gh issue list "${issue_flags[@]}" 2>/dev/null || echo "[]")
+    issues_json=$(gh_list "$nwo issues" issue list "${issue_flags[@]}") || issues_json="[]"
 
     echo "$issues_json" | jq -c --arg cutoff "$cutoff" '.[] | select(.updatedAt < $cutoff)' | while IFS= read -r item; do
       local number title updated
@@ -5406,7 +5490,9 @@ cmd_stale_issues_process_repo() {
         if $DRY_RUN; then
           echo -e "      ${YELLOW}WOULD CLOSE${NC} #${number} ${DIM}(issue, last activity ${updated})${NC} ${title}"
         else
-          [ -n "$STALE_ISSUES_COMMENT" ] && gh issue comment "$number" --repo "$nwo" --body "$STALE_ISSUES_COMMENT" &>/dev/null
+          if [ -n "$STALE_ISSUES_COMMENT" ]; then
+            gh issue comment "$number" --repo "$nwo" --body "$STALE_ISSUES_COMMENT" &>/dev/null || warn "${nwo}#${number}: comment not posted"
+          fi
           if gh issue close "$number" --repo "$nwo" &>/dev/null; then
             echo -e "      ${GREEN}CLOSED${NC} #${number} ${DIM}(issue, ${updated})${NC} ${title}"
           else
@@ -5421,11 +5507,11 @@ cmd_stale_issues_process_repo() {
 
   # Process PRs
   if [ "$STALE_ISSUES_TYPE" = "all" ] || [ "$STALE_ISSUES_TYPE" = "pr" ]; then
-    local -a pr_flags=(--repo "$nwo" --state open --json number,title,updatedAt --limit 200)
+    local -a pr_flags=(--repo "$nwo" --state open --json number,title,updatedAt --limit 10000)
     [ -n "$STALE_ISSUES_LABEL" ] && pr_flags+=(--label "$STALE_ISSUES_LABEL")
 
     local prs_json
-    prs_json=$(gh pr list "${pr_flags[@]}" 2>/dev/null || echo "[]")
+    prs_json=$(gh_list "$nwo PRs" pr list "${pr_flags[@]}") || prs_json="[]"
 
     echo "$prs_json" | jq -c --arg cutoff "$cutoff" '.[] | select(.updatedAt < $cutoff)' | while IFS= read -r item; do
       local number title updated
@@ -5437,7 +5523,9 @@ cmd_stale_issues_process_repo() {
         if $DRY_RUN; then
           echo -e "      ${YELLOW}WOULD CLOSE${NC} #${number} ${DIM}(PR, last activity ${updated})${NC} ${title}"
         else
-          [ -n "$STALE_ISSUES_COMMENT" ] && gh pr comment "$number" --repo "$nwo" --body "$STALE_ISSUES_COMMENT" &>/dev/null
+          if [ -n "$STALE_ISSUES_COMMENT" ]; then
+            gh pr comment "$number" --repo "$nwo" --body "$STALE_ISSUES_COMMENT" &>/dev/null || warn "${nwo}#${number}: comment not posted"
+          fi
           if gh pr close "$number" --repo "$nwo" &>/dev/null; then
             echo -e "      ${GREEN}CLOSED${NC} #${number} ${DIM}(PR, ${updated})${NC} ${title}"
           else
@@ -5488,6 +5576,7 @@ cmd_stale_issues_main() {
   fi
   echo ""
 
+  skip_init
   if $STALE_ISSUES_CLOSE && ! confirm "Close stale issues/PRs?"; then
     echo "Cancelled."
     exit 0
@@ -5501,6 +5590,7 @@ cmd_stale_issues_main() {
   done <<< "$repo_list"
 
   echo ""
+  print_skips
   if $DRY_RUN; then
     echo -e "${YELLOW}DRY RUN — no changes were applied.${NC}"
   else
@@ -5762,6 +5852,7 @@ cmd_webhook_audit_main() {
   fi
   echo ""
 
+  skip_init
   local total_repos=0 repos_with_hooks=0 total_hooks=0 inactive_hooks=0
 
   while IFS= read -r nwo; do
@@ -5769,7 +5860,7 @@ cmd_webhook_audit_main() {
     total_repos=$((total_repos + 1))
 
     local hooks_json
-    hooks_json=$(gh api "repos/${nwo}/hooks" 2>/dev/null || echo "[]")
+    hooks_json=$(gh_paginate "$nwo" "repos/${nwo}/hooks?per_page=100" </dev/null) || continue
 
     local hook_count
     hook_count=$(echo "$hooks_json" | jq 'if type == "array" then length else 0 end')
@@ -5823,6 +5914,7 @@ cmd_webhook_audit_main() {
   echo -e "  Repos with hooks:   ${BOLD}${repos_with_hooks}${NC}"
   echo -e "  Total webhooks:     ${BOLD}${total_hooks}${NC}"
   echo -e "  Inactive/failing:   ${YELLOW}${inactive_hooks}${NC}"
+  print_skips
   echo ""
 }
 
@@ -5879,8 +5971,8 @@ cmd_cleanup_packages_parse_args() {
     esac
   done
 
-  [ -z "$CLEANUP_PKG_TYPE" ] && die "cleanup-packages: --type is required"
-  ! [[ "$CLEANUP_PKG_KEEP" =~ ^[0-9]+$ ]] && die "cleanup-packages: --keep must be a non-negative number"
+  [ -n "$CLEANUP_PKG_TYPE" ] || die "cleanup-packages: --type is required"
+  [[ "$CLEANUP_PKG_KEEP" =~ ^[0-9]+$ ]] || die "cleanup-packages: --keep must be a non-negative number"
 }
 
 cmd_cleanup_packages_main() {
@@ -5913,10 +6005,10 @@ cmd_cleanup_packages_main() {
   echo -e "${DIM}Fetching packages...${NC}"
   local packages_json
   if [ -n "$CLEANUP_PKG_PACKAGE" ]; then
-    packages_json=$(gh api "${api_base}/packages/${CLEANUP_PKG_TYPE}/${CLEANUP_PKG_PACKAGE}" 2>/dev/null \
+    packages_json=$(gh api "${api_base}/packages/${CLEANUP_PKG_TYPE}/$(jq -rn --arg n "$CLEANUP_PKG_PACKAGE" '$n | @uri')" 2>/dev/null \
       | jq '[.]') || die "Failed to fetch package: ${CLEANUP_PKG_PACKAGE}"
   else
-    packages_json=$(gh api "${api_base}/packages?package_type=${CLEANUP_PKG_TYPE}&per_page=100" 2>/dev/null) \
+    packages_json=$(gh_paginate "packages" "${api_base}/packages?package_type=${CLEANUP_PKG_TYPE}&per_page=100") \
       || die "Failed to list packages"
   fi
 
@@ -5931,57 +6023,65 @@ cmd_cleanup_packages_main() {
   echo -e "Found ${BOLD}${pkg_count}${NC} packages"
   echo ""
 
-  if ! confirm "Clean up old versions (keeping ${CLEANUP_PKG_KEEP} per package)?"; then
+  # First pass: what would go, as "package<TAB>id<TAB>label<TAB>date".
+  skip_init
+  local list_file pkg_name encoded_name versions_json ver_count total=0
+  list_file=$(tmp_new)
+  while IFS= read -r pkg_name; do
+    [ -z "$pkg_name" ] && continue
+    encoded_name=$(jq -rn --arg n "$pkg_name" '$n | @uri')
+    versions_json=$(gh_paginate "$pkg_name" \
+      "${api_base}/packages/${CLEANUP_PKG_TYPE}/${encoded_name}/versions?per_page=100" </dev/null) || continue
+    ver_count=$(printf '%s' "$versions_json" | jq 'length')
+    if [ "$ver_count" -le "$CLEANUP_PKG_KEEP" ]; then
+      $VERBOSE && echo -e "  ${DIM}${pkg_name}: ${ver_count} versions (keeping all)${NC}"
+      continue
+    fi
+    echo -e "  ${BOLD}${pkg_name}${NC}: ${ver_count} versions, $((ver_count - CLEANUP_PKG_KEEP)) to delete"
+    printf '%s' "$versions_json" | jq -r --arg pkg "$pkg_name" --argjson keep "$CLEANUP_PKG_KEEP" '
+      sort_by(.created_at) | reverse | .[$keep:][]
+      | [$pkg, (.id | tostring), (.metadata.container.tags[0] // .name // "unknown"), .created_at[:10]] | @tsv' >> "$list_file"
+  done < <(printf '%s' "$packages_json" | jq -r '.[].name')
+  print_skips
+
+  total=$(count_lines "$list_file")
+  if [ "$total" -eq 0 ]; then
+    echo -e "${GREEN}No versions to clean up.${NC}"
+    exit 0
+  fi
+  if [ "$CLEANUP_PKG_TYPE" = container ]; then
+    warn "a multi-platform image stores one untagged version per platform: deleting those breaks its tag"
+  fi
+
+  local ver_id ver_name created deleted=0 fail=0
+  if $DRY_RUN; then
+    while IFS=$'\t' read -r pkg_name ver_id ver_name created; do
+      echo -e "    ${YELLOW}WOULD DELETE${NC} ${pkg_name} ${ver_name} ${DIM}(${created})${NC}"
+    done < "$list_file"
+    echo ""
+    echo -e "${YELLOW}DRY RUN — no versions were deleted.${NC}"
+    exit 0
+  fi
+
+  if ! confirm "Delete ${total} version(s), keeping the ${CLEANUP_PKG_KEEP} newest per package? This is permanent."; then
     echo "Cancelled."
     exit 0
   fi
   echo ""
 
-  echo "$packages_json" | jq -r '.[].name' | while IFS= read -r pkg_name; do
-    [ -z "$pkg_name" ] && continue
-
-    # URL-encode package name (replace / with %2F for container packages)
-    local encoded_name="${pkg_name//\//%2F}"
-
-    local versions_json
-    versions_json=$(gh api "${api_base}/packages/${CLEANUP_PKG_TYPE}/${encoded_name}/versions?per_page=100" 2>/dev/null || echo "[]")
-
-    local ver_count
-    ver_count=$(echo "$versions_json" | jq 'length')
-
-    if [ "$ver_count" -le "$CLEANUP_PKG_KEEP" ]; then
-      $VERBOSE && echo -e "  ${DIM}${pkg_name}: ${ver_count} versions (keeping all)${NC}"
-      continue
+  while IFS=$'\t' read -r pkg_name ver_id ver_name created; do
+    encoded_name=$(jq -rn --arg n "$pkg_name" '$n | @uri')
+    if gh api -X DELETE "${api_base}/packages/${CLEANUP_PKG_TYPE}/${encoded_name}/versions/${ver_id}" &>/dev/null </dev/null; then
+      deleted=$((deleted + 1))
+      echo -e "    ${GREEN}DELETED${NC} ${pkg_name} ${ver_name} ${DIM}(${created})${NC}"
+    else
+      fail=$((fail + 1))
+      echo -e "    ${RED}FAILED${NC}  ${pkg_name} ${ver_name}"
     fi
-
-    local to_delete=$((ver_count - CLEANUP_PKG_KEEP))
-    echo -e "  ${BOLD}${pkg_name}${NC}: ${ver_count} versions, deleting ${to_delete}"
-
-    # Versions are returned newest first; skip $KEEP, delete rest
-    echo "$versions_json" | jq -c ".[$CLEANUP_PKG_KEEP:][]" | while IFS= read -r version; do
-      local ver_id ver_name created
-      ver_id=$(echo "$version" | jq -r '.id')
-      ver_name=$(echo "$version" | jq -r '.metadata.container.tags[0] // .name // "unknown"')
-      created=$(echo "$version" | jq -r '.created_at[:10]')
-
-      if $DRY_RUN; then
-        echo -e "    ${YELLOW}WOULD DELETE${NC} ${ver_name} ${DIM}(${created})${NC}"
-      else
-        if gh api -X DELETE "${api_base}/packages/${CLEANUP_PKG_TYPE}/${encoded_name}/versions/${ver_id}" &>/dev/null; then
-          echo -e "    ${GREEN}DELETED${NC} ${ver_name} ${DIM}(${created})${NC}"
-        else
-          echo -e "    ${RED}FAILED${NC}  ${ver_name}"
-        fi
-      fi
-    done
-  done
+  done < "$list_file"
 
   echo ""
-  if $DRY_RUN; then
-    echo -e "${YELLOW}DRY RUN — no versions were deleted.${NC}"
-  else
-    echo -e "${GREEN}Done!${NC}"
-  fi
+  echo -e "${GREEN}Done!${NC} Deleted: ${BOLD}${deleted}${NC}, Failed: ${BOLD}${fail}${NC}"
 }
 
 # =============================================================================
@@ -6210,6 +6310,7 @@ cmd_packages_delete_from() {
     warn "this token has no delete:packages scope: every deletion will be refused"
     scope_hint "read:packages,delete:packages"
   fi
+  dry_run_stop "nothing deleted"
   if ! confirm "Delete ${total} package(s), every version of each? This is permanent."; then
     echo "Cancelled."
     exit 0
@@ -6407,7 +6508,7 @@ cmd_collaborator_audit_parse_args() {
     esac
   done
 
-  [ -z "$COLLAB_AUDIT_TARGET" ] && die "collaborator-audit: --org or --user is required"
+  [ -n "$COLLAB_AUDIT_TARGET" ] || die "collaborator-audit: --org or --user is required"
 }
 
 cmd_collaborator_audit_main() {
@@ -6426,6 +6527,7 @@ cmd_collaborator_audit_main() {
     | jq -r '.[].nameWithOwner') || die "Failed to list repos"
   echo ""
 
+  skip_init
   local total_repos=0 repos_with_collabs=0 total_collabs=0
 
   while IFS= read -r nwo; do
@@ -6436,7 +6538,7 @@ cmd_collaborator_audit_main() {
     [ -n "$COLLAB_AUDIT_PERMISSION" ] && query="${query}&permission=${COLLAB_AUDIT_PERMISSION}"
 
     local collabs_json
-    collabs_json=$(gh api "repos/${nwo}/collaborators?${query}" 2>/dev/null || echo "[]")
+    collabs_json=$(gh_paginate "$nwo" "repos/${nwo}/collaborators?${query}" </dev/null) || continue
 
     local collab_count
     collab_count=$(echo "$collabs_json" | jq 'if type == "array" then length else 0 end')
@@ -6473,6 +6575,7 @@ cmd_collaborator_audit_main() {
   echo -e "  Repos scanned:            ${BOLD}${total_repos}${NC}"
   echo -e "  Repos with collaborators: ${BOLD}${repos_with_collabs}${NC}"
   echo -e "  Total collaborators:      ${BOLD}${total_collabs}${NC}"
+  print_skips
   echo ""
 }
 
@@ -6678,7 +6781,10 @@ cmd_repo_template_main() {
     # Sync branch protection
     if $REPO_TEMPLATE_SYNC_PROTECTION; then
       local target_branch
-      target_branch=$(gh api "repos/${nwo}" --jq '.default_branch' 2>/dev/null)
+      target_branch=$(gh api "repos/${nwo}" --jq '.default_branch' 2>/dev/null) || {
+        echo -e "    ${RED}FAILED${NC} branch protection (repository could not be read)"
+        continue
+      }
 
       if $DRY_RUN; then
         echo -e "    ${YELLOW}WOULD SYNC${NC} branch protection (${target_branch})"
@@ -6784,7 +6890,8 @@ cmd_pr_cleanup_process_repo() {
   local cutoff="$2"
 
   local prs_json
-  prs_json=$(gh pr list --repo "$nwo" --state open --json number,title,updatedAt,isDraft,headRefName --limit 200 2>/dev/null || echo "[]")
+  prs_json=$(gh_list "$nwo" pr list --repo "$nwo" --state open \
+    --json number,title,updatedAt,isDraft,headRefName,isCrossRepository --limit 10000) || return 0
 
   # Filter by date and optionally by draft status
   local filter
@@ -6806,12 +6913,14 @@ cmd_pr_cleanup_process_repo() {
   fi
 
   echo "$stale_prs" | jq -c '.[]' | while IFS= read -r pr; do
-    local number title updated is_draft head_branch
+    local number title updated is_draft head_branch own_branch
     number=$(echo "$pr" | jq -r '.number')
     title=$(echo "$pr" | jq -r '.title')
     updated=$(echo "$pr" | jq -r '.updatedAt[:10]')
     is_draft=$(echo "$pr" | jq -r '.isDraft')
     head_branch=$(echo "$pr" | jq -r '.headRefName')
+    # A fork's branch may share its name with one of this repository's.
+    own_branch=$(echo "$pr" | jq -r '.isCrossRepository == false')
 
     local draft_label=""
     [ "$is_draft" = "true" ] && draft_label=" ${DIM}[draft]${NC}"
@@ -6819,16 +6928,22 @@ cmd_pr_cleanup_process_repo() {
     if $PR_CLEANUP_CLOSE; then
       if $DRY_RUN; then
         echo -e "    ${YELLOW}WOULD CLOSE${NC} #${number}${draft_label} ${DIM}(${updated})${NC} ${title}"
-        $PR_CLEANUP_DELETE_BRANCH && echo -e "      ${YELLOW}WOULD DELETE${NC} branch ${head_branch}"
+        if $PR_CLEANUP_DELETE_BRANCH && $own_branch; then
+          echo -e "      ${YELLOW}WOULD DELETE${NC} branch ${head_branch}"
+        fi
       else
-        [ -n "$PR_CLEANUP_COMMENT" ] && gh pr comment "$number" --repo "$nwo" --body "$PR_CLEANUP_COMMENT" &>/dev/null
+        if [ -n "$PR_CLEANUP_COMMENT" ]; then
+          gh pr comment "$number" --repo "$nwo" --body "$PR_CLEANUP_COMMENT" &>/dev/null || warn "${nwo}#${number}: comment not posted"
+        fi
         if gh pr close "$number" --repo "$nwo" &>/dev/null; then
           echo -e "    ${GREEN}CLOSED${NC} #${number}${draft_label} ${DIM}(${updated})${NC} ${title}"
           if $PR_CLEANUP_DELETE_BRANCH; then
-            if gh api -X DELETE "repos/${nwo}/git/refs/heads/${head_branch}" &>/dev/null; then
+            if ! $own_branch; then
+              echo -e "      ${DIM}branch ${head_branch} is in a fork, left alone${NC}"
+            elif gh api -X DELETE "repos/${nwo}/git/refs/heads/$(cmd_branches_ref_path "$head_branch")" &>/dev/null; then
               echo -e "      ${GREEN}DELETED${NC} branch ${head_branch}"
             else
-              echo -e "      ${DIM}branch ${head_branch} not deleted (may be from fork)${NC}"
+              echo -e "      ${RED}FAILED${NC}  branch ${head_branch} not deleted"
             fi
           fi
         else
@@ -6879,6 +6994,7 @@ cmd_pr_cleanup_main() {
   fi
   echo ""
 
+  skip_init
   if $PR_CLEANUP_CLOSE && ! confirm "Close stale PRs?"; then
     echo "Cancelled."
     exit 0
@@ -6892,6 +7008,7 @@ cmd_pr_cleanup_main() {
   done <<< "$repo_list"
 
   echo ""
+  print_skips
   if $DRY_RUN; then
     echo -e "${YELLOW}DRY RUN — no changes were applied.${NC}"
   else
@@ -6948,6 +7065,13 @@ cmd_activity_report_parse_args() {
   done
 }
 
+# cmd_activity_report_count <search qualifiers> — a failed search is an error:
+# printing 0 for it would be a false report.
+cmd_activity_report_count() {
+  gh_api_retry "search/issues?q=$1&per_page=1" --jq '.total_count' 2>/dev/null \
+    || die "activity-report: GitHub search failed (rate limit, or no access)"
+}
+
 cmd_activity_report_main() {
   cmd_activity_report_parse_args "$@"
   preflight_check
@@ -6986,30 +7110,27 @@ cmd_activity_report_main() {
 
   # Count repos (total + active)
   local repos_json
-  repos_json=$(gh repo list "$ACTIVITY_REPORT_TARGET" --json nameWithOwner,pushedAt --source --no-archived --limit 9999 2>/dev/null) || repos_json="[]"
+  repos_json=$(gh repo list "$ACTIVITY_REPORT_TARGET" --json nameWithOwner,pushedAt --source --no-archived --limit 9999 2>/dev/null) \
+    || die "activity-report: failed to list repos"
   local total_repos active_repos
   total_repos=$(echo "$repos_json" | jq 'length')
   active_repos=$(echo "$repos_json" | jq --arg since "${ACTIVITY_REPORT_SINCE}T00:00:00Z" '[.[] | select(.pushedAt >= $since)] | length')
 
   # PRs opened
   local prs_opened
-  prs_opened=$(gh api "search/issues?q=${search_target}+is:pr+created:${ACTIVITY_REPORT_SINCE}..${ACTIVITY_REPORT_UNTIL}&per_page=1" 2>/dev/null \
-    | jq '.total_count // 0' || echo "0")
+  prs_opened=$(cmd_activity_report_count "${search_target}+is:pr+created:${ACTIVITY_REPORT_SINCE}..${ACTIVITY_REPORT_UNTIL}") || exit 1
 
   # PRs merged
   local prs_merged
-  prs_merged=$(gh api "search/issues?q=${search_target}+is:pr+is:merged+merged:${ACTIVITY_REPORT_SINCE}..${ACTIVITY_REPORT_UNTIL}&per_page=1" 2>/dev/null \
-    | jq '.total_count // 0' || echo "0")
+  prs_merged=$(cmd_activity_report_count "${search_target}+is:pr+is:merged+merged:${ACTIVITY_REPORT_SINCE}..${ACTIVITY_REPORT_UNTIL}") || exit 1
 
   # Issues opened
   local issues_opened
-  issues_opened=$(gh api "search/issues?q=${search_target}+is:issue+created:${ACTIVITY_REPORT_SINCE}..${ACTIVITY_REPORT_UNTIL}&per_page=1" 2>/dev/null \
-    | jq '.total_count // 0' || echo "0")
+  issues_opened=$(cmd_activity_report_count "${search_target}+is:issue+created:${ACTIVITY_REPORT_SINCE}..${ACTIVITY_REPORT_UNTIL}") || exit 1
 
   # Issues closed
   local issues_closed
-  issues_closed=$(gh api "search/issues?q=${search_target}+is:issue+is:closed+closed:${ACTIVITY_REPORT_SINCE}..${ACTIVITY_REPORT_UNTIL}&per_page=1" 2>/dev/null \
-    | jq '.total_count // 0' || echo "0")
+  issues_closed=$(cmd_activity_report_count "${search_target}+is:issue+is:closed+closed:${ACTIVITY_REPORT_SINCE}..${ACTIVITY_REPORT_UNTIL}") || exit 1
 
   case "$ACTIVITY_REPORT_FORMAT" in
     json)
@@ -7213,7 +7334,7 @@ cmd_sync_forks_main() {
   local synced=0 uptodate=0 conflict=0 skipped=0
   local nwo parent parent_ref parent_oid fork_ref fork_oid archived locked empty \
         stars forks watchers pushed created disk branch status detail
-  while IFS=$'\t' read -r nwo parent parent_ref parent_oid fork_ref fork_oid \
+  while IFS=$'\x1f' read -r nwo parent parent_ref parent_oid fork_ref fork_oid \
                           archived locked empty stars forks watchers pushed created disk; do
     [ -z "$nwo" ] && continue
 
@@ -7257,7 +7378,7 @@ cmd_sync_forks_main() {
       *)          skipped=$((skipped + 1));  skip_note "$nwo" "$detail"
                   echo -e "  ${DIM}SKIPPED   ${nwo} (${detail})${NC}" ;;
     esac
-  done < "$meta_file"
+  done < <(tsv_fields < "$meta_file")
 
   echo ""
   if $DRY_RUN; then
@@ -7601,9 +7722,9 @@ cmd_artifact_cleanup_main() {
       done
   if $VERBOSE; then
     echo ""
-    while IFS=$'\t' read -r r id name sz branch created; do
+    while IFS=$'\x1f' read -r r id name sz branch created; do
       echo -e "    ${DIM}${r}  ${name}  $(human_bytes "$sz")  ${branch}  ${created%%T*}${NC}"
-    done < "$cand_file"
+    done < <(tsv_fields < "$cand_file")
   fi
   echo ""
 
@@ -7619,7 +7740,7 @@ cmd_artifact_cleanup_main() {
   fi
 
   local deleted=0 fail=0 freed=0 r id name sz branch created
-  while IFS=$'\t' read -r r id name sz branch created; do
+  while IFS=$'\x1f' read -r r id name sz branch created; do
     if gh api --method DELETE "repos/${r}/actions/artifacts/${id}" &>/dev/null; then
       deleted=$((deleted + 1)); freed=$((freed + sz))
       $VERBOSE && echo -e "  ${GREEN}DELETED${NC}  ${r} ${DIM}${name}${NC}"
@@ -7627,7 +7748,7 @@ cmd_artifact_cleanup_main() {
       fail=$((fail + 1))
       echo -e "  ${RED}FAILED${NC}   ${r} ${DIM}${name}${NC}"
     fi
-  done < "$cand_file"
+  done < <(tsv_fields < "$cand_file")
 
   echo ""
   echo -e "${GREEN}Done!${NC} Deleted: ${BOLD}${deleted}${NC}, Failed: ${BOLD}${fail}${NC}, Reclaimed: ${BOLD}$(human_bytes "$freed")${NC}"
@@ -7801,9 +7922,9 @@ cmd_run_cleanup_main() {
       done
   if $VERBOSE; then
     echo ""
-    while IFS=$'\t' read -r r id name concl branch created; do
+    while IFS=$'\x1f' read -r r id name concl branch created; do
       echo -e "    ${DIM}${r}  ${name}  ${concl}  ${branch}  ${created%%T*}${NC}"
-    done < "$cand_file"
+    done < <(tsv_fields < "$cand_file")
   fi
   echo ""
 
@@ -7819,7 +7940,7 @@ cmd_run_cleanup_main() {
   fi
 
   local deleted=0 fail=0 r id name concl branch created
-  while IFS=$'\t' read -r r id name concl branch created; do
+  while IFS=$'\x1f' read -r r id name concl branch created; do
     if gh api --method DELETE "repos/${r}/actions/runs/${id}" &>/dev/null; then
       deleted=$((deleted + 1))
       $VERBOSE && echo -e "  ${GREEN}DELETED${NC}  ${r} ${DIM}#${id} ${name}${NC}"
@@ -7827,7 +7948,7 @@ cmd_run_cleanup_main() {
       fail=$((fail + 1))
       echo -e "  ${RED}FAILED${NC}   ${r} ${DIM}#${id} ${name}${NC}"
     fi
-  done < "$cand_file"
+  done < <(tsv_fields < "$cand_file")
 
   echo ""
   echo -e "${GREEN}Done!${NC} Deleted: ${BOLD}${deleted}${NC}, Failed: ${BOLD}${fail}${NC}"
@@ -7980,6 +8101,10 @@ cmd_gist_delete_from() {
   fi
   echo -e "${YELLOW}${total} gist(s) to delete${NC}"
   echo ""
+  if $DRY_RUN; then
+    sed 's/^/  /' "$list_file"
+    dry_run_stop "no gists were deleted"
+  fi
   if ! confirm "Delete ${total} gist(s)? This is permanent."; then
     echo "Cancelled."
     exit 0
@@ -9311,6 +9436,10 @@ cmd_follow_audit_unfollow() {
     exit 0
   fi
   echo -e "${YELLOW}${total} account(s) to unfollow${NC}"
+  if $DRY_RUN; then
+    sed 's/^/  /' "$list_file"
+    dry_run_stop "nobody was unfollowed"
+  fi
   if ! confirm "Unfollow ${total} account(s)?"; then
     echo "Cancelled."
     exit 0
