@@ -23,6 +23,7 @@ chmod +x /usr/local/bin/github-helpers
 
 - [gh](https://cli.github.com) — GitHub CLI (authenticated via `gh auth login`)
 - [jq](https://jqlang.github.io/jq/) — JSON processor
+- bash 3.2 or newer — the `/bin/bash` of macOS works
 
 ### Use it from an AI agent
 
@@ -158,6 +159,8 @@ github-helpers cleanup-forks --from cleanup-forks.txt
 Deleting a fork permanently closes any pull request opened from it, so open PRs protect a
 fork by default. Anything that cannot be fully resolved is reported as `SKIP` and never
 deleted. Orphans need a second confirmation because their divergence cannot be verified.
+The command printed after a dry run repeats the protections you opted out of, so `--from`
+applies the same rules; `--no-verify` prints every name before asking.
 
 Deletion needs the `delete_repo` scope: `gh auth refresh -h github.com -s delete_repo`.
 
@@ -223,7 +226,10 @@ with more than 100 open PRs is deleted.
 | `-y` | Skip the confirmation prompt |
 
 `--from` rescans the listed repos: a branch whose SHA moved since the dry run, or whose
-verdict changed (an open PR appeared, for instance), is skipped and reported. The list keeps
+verdict is no longer the listed one (`was MERGED, now PR_CLOSED`), is skipped and reported.
+The SHA is read once more right before each deletion. The rules of the dry run (`--strict`,
+`--stale-days`, `--exclude`) are part of the command it prints: pass them again with `--from`.
+`--repo`, `--org` and `--user` narrow the list. The list keeps
 each branch's SHA, so a branch deleted by mistake can be restored with
 `gh api repos/OWNER/REPO/git/refs -f ref=refs/heads/BRANCH -f sha=SHA`.
 
@@ -264,6 +270,9 @@ github-helpers release-cleanup --user maxgfr --pre-only --keep 3 -y
 | `--keep N` | Releases to keep (default: 5) |
 | `--pre-only` | Only delete pre-releases |
 
+The releases are listed before the confirmation, and only those are deleted: one published
+while the prompt waits is left alone.
+
 #### `pr-cleanup` — Find and close abandoned PRs
 
 Find and optionally close pull requests with no activity in N days.
@@ -282,7 +291,10 @@ github-helpers pr-cleanup --repo maxgfr/my-repo --close --delete-branch --dry-ru
 | `--draft-only` | Only target draft PRs |
 | `--close` | Close abandoned PRs |
 | `--comment TEXT` | Comment before closing |
-| `--delete-branch` | Delete head branch after closing |
+| `--delete-branch` | Delete head branch after closing, unless it moved since it was listed |
+
+With `--close`, the pull requests are listed first and only those are closed. `stale-issues
+--close` works the same way.
 
 #### `cleanup-packages` — Delete old package versions
 
@@ -331,6 +343,13 @@ github-helpers packages --from packages-delete.txt      # deletes what is left i
 | `--delete` | Delete the matched packages, every version (needs at least one filter) |
 | `--dry-run` / `--out FILE` / `--from FILE` | Review loop: write the annotated list, edit it, delete what is left |
 | `--format FORMAT` | text, json, csv or md |
+
+Each line of the list names the owner: `users/me/container/app`, `orgs/my-company/npm/tool`.
+`--from` deletes from that owner, and refuses a `--user` or `--org` that says otherwise.
+
+> **Behaviour change.** Lists written before 1.10.4 hold `container/app`, without an owner.
+> They are refused unless you pass `--user NAME` or `--org NAME`: read back without the
+> `--org` of the dry run, such a list deleted packages of *your* account.
 
 Deleting a package removes every version for good, and its name cannot be reused for
 30 days; GitHub refuses to delete a public package with more than 5,000 downloads (it
@@ -449,6 +468,9 @@ Filters are **ANDed**, unlike `unstar`'s default OR — you are building a delet
 an OR would be a trap. `--empty` reads file sizes from the listing for free and only
 fetches the content of gists whose largest file is under 64 bytes. The generated list is
 annotated, because a bare 32-hex gist id tells a human nothing.
+
+`--from` acts on the listed ids and refuses filters, which it used to ignore in silence.
+`unstar`, `packages` and `follow-audit` do the same.
 
 #### `notifications` — Triage your notification inbox
 
@@ -642,6 +664,10 @@ github-helpers webhook-audit --repo maxgfr/my-repo
 | `--user NAME` / `--org NAME` | Target (default: authenticated user) |
 | `--limit N` | Max repos to scan |
 
+A webhook URL can be a credential. The login, the query values and the token-like path
+segments (Slack, Discord, long random strings) are printed as `***`; `-v` shows the hook id,
+to read the full URL with `gh api repos/OWNER/REPO/hooks/ID`.
+
 #### `collaborator-audit` — Audit outside collaborators
 
 List outside collaborators and their permission levels across repos.
@@ -675,6 +701,11 @@ github-helpers activity-report --user octocat --format csv
 | `--since DATE` | Start date YYYY-MM-DD (default: 30 days ago) |
 | `--until DATE` | End date YYYY-MM-DD (default: today) |
 | `--format FORMAT` | `text`, `json`, `csv` (default: text) |
+
+A repo is *active* when its last push falls inside the period. GitHub only keeps the last
+push, so a repo pushed after `--until` may have been active too: those are counted apart, as
+`pushed_later`. `incomplete_results` is `true`, with a warning, when GitHub's search timed out
+and the counts are too low.
 
 ---
 
@@ -752,7 +783,7 @@ github-helpers follow-audit --not-following-back --exclude keep.txt --unfollow -
 | `--not-following-back` | You follow them, they do not follow you (default view) |
 | `--not-followed-by-me` | They follow you, you do not follow back |
 | `--mutuals` | Mutual follows |
-| `--exclude FILE` | Logins never to unfollow, one per line |
+| `--exclude FILE` | Logins never to unfollow, one per line (also applies to `--from`) |
 | `--inactive N` | No push to a public repo of theirs in N days |
 | `--unfollow` | Unfollow (only with `--not-following-back`) |
 | `--format text\|json\|csv\|md`, `--out FILE` | Export |
@@ -1004,7 +1035,10 @@ github-helpers mirror --user maxgfr --target "git@gitlab.com:maxgfr/{name}.git" 
 | `--repo OWNER/REPO` | Single repo |
 | `--user NAME` / `--org NAME` | All repos from user/org |
 | `--target URL` | Target URL template with `{name}` placeholder |
-| `--dir PATH` | Temp directory for bare clones |
+| `--dir PATH` | Where the temporary bare clones go; what it already holds is left alone |
+
+Exits `2` if any repo could not be mirrored. Credentials in `--target` are not printed, but
+`git` still receives the URL: prefer SSH or a credential helper.
 
 #### `bulk-settings` — Apply repo settings in batch
 
@@ -1074,7 +1108,7 @@ github-helpers bulk-merge --author app/renovate --minor-only --dry-run
 **This writes to default branches.** Checks must pass unless you pass `--no-checks`,
 drafts are always skipped, and only `mergeStateStatus == CLEAN` is merged — `DIRTY`,
 `BLOCKED`, `BEHIND` and `UNKNOWN` never are. Every PR is listed before the single
-confirmation. Titles whose bump cannot be parsed count as `unknown`, which both
+confirmation, and GitHub refuses the merge if its head moved since. Titles whose bump cannot be parsed count as `unknown`, which both
 `--patch-only` and `--minor-only` exclude.
 
 #### `backup` — Export repos and their metadata locally
@@ -1094,8 +1128,8 @@ github-helpers backup --verify /tmp/bk
 | `--gists` | Also back up your gists |
 | `--assets` | Also download release binaries (can be large) |
 | `--include-forks` | Include forks (excluded by default) |
-| `--resume` | Skip repos already recorded as done |
-| `--verify DIR` | Check an existing backup against its manifest |
+| `--resume` | Skip repos already saved with at least the same options |
+| `--verify DIR` | Check that an existing backup is intact and complete |
 
 ```
 DIR/manifest.json                 counts, timestamps, sha256 per file
@@ -1109,8 +1143,14 @@ DIR/<owner>/<repo>/issue_comments.json, review_comments.json, pulls.json, …
 `issue_comments.json` and `review_comments.json`, the biggest omission in a naive backup.
 
 Every file is written as `.part` and renamed on success, so the presence of a final file
-proves the write completed; that is what makes `--resume` safe. `--verify` re-checks every
-sha256 and exits `2` on any missing or mismatched file.
+proves the write completed; that is what makes `--resume` safe. A mirror or a bundle replaces
+the previous one only once it is complete. Release assets are checked against the size GitHub
+announces, and recorded in the manifest like any other file.
+
+`--verify` re-checks every sha256 and exits `2` on any missing or mismatched file, and also
+when something you asked for could not be saved (`INCOMPLETE me/proj (assets)`): run the same
+backup again with `--resume` to fetch only what is missing. Backups made with `--assets`
+before 1.10.4 did not record their assets and are reported that way once.
 
 **Not included:** Git LFS objects, release binaries (unless `--assets`), Actions logs,
 Projects, Discussions and Packages.
@@ -1162,6 +1202,12 @@ across every owner; `backup` is a dated snapshot of one owner that also saves is
 releases; `clone-org` is working copies of one owner for day-to-day work.
 
 **Not included:** Git LFS objects, issues/PRs/releases (use `backup`).
+
+### Large accounts
+
+GitHub answers a repo list filtered by language, topic or internal visibility from its search
+index, which stops at 1000 results. The commands say so when a list reaches that number, and
+filter by archive status themselves beyond it.
 
 ### Common flags
 

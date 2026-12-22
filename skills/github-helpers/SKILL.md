@@ -17,7 +17,7 @@ for bulk GitHub maintenance. This skill tells you how to run it safely.
      curl -fsSL https://raw.githubusercontent.com/maxgfr/github-helpers/main/script.sh -o /usr/local/bin/github-helpers
      chmod +x /usr/local/bin/github-helpers
      ```
-2. It needs `gh` (authenticated: `gh auth status`), `jq`, `git` and bash 4+.
+2. It needs `gh` (authenticated: `gh auth status`), `jq`, `git` and bash 3.2+.
    If `gh` is not logged in, ask the user to run `gh auth login` themselves —
    it is interactive. If the error says the rate limit is exhausted, the login
    is fine: do not ask for a re-login, wait for the reset time it prints.
@@ -39,13 +39,15 @@ for bulk GitHub maintenance. This skill tells you how to run it safely.
 - **Prefer the review loop** where a command offers it (`unstar`,
   `cleanup-forks`, `cleanup-branches`, `packages`): `--dry-run` writes a list
   file, the user can edit it, then `--from FILE` executes exactly that list.
+  Run the command the dry run prints: it repeats the options that shaped the
+  list.
 - **Machine-readable output**: commands that take `--format json|csv|md` (not
   all do — check `--help`) write the payload to stdout and progress to stderr,
   so `github-helpers <cmd> --format json 2>/dev/null | jq …` is safe to parse.
 - **Partial failures are normal.** A 403/404 on one repo is skipped and
   summarised at the end ("Skipped: N"), not fatal. Report those repos as *not
-  checked*: a clean result says nothing about them. `backup` and `download`
-  exit `2` when some repos failed; report which ones.
+  checked*: a clean result says nothing about them. `backup`, `download` and
+  `mirror` exit `2` when some repos failed; report which ones.
 - **Targeting** is the same everywhere: `--org NAME` / `--user NAME`, a single
   `--repo OWNER/NAME`, and the filters `--archived`, `--not-archived`, `--fork`,
   `--source`, `--language`, `--topic`, `--visibility`, `--limit` where they apply.

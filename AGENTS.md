@@ -30,7 +30,10 @@ Defined at the top of `script.sh`. **Use them — do not re-implement.**
 | `cutoff_date N days\|months\|years` | ISO-8601 UTC, cross-platform |
 | `parse_size 100MB` / `human_bytes N` | Byte sizes, base 1024 |
 | `count_lines FILE` | Non-blank line count, always one integer |
-| `tmp_new` | Temp file registered with the single global EXIT trap |
+| `tmp_new` | Temp file in `TMP_DIR`, removed by the single global EXIT trap |
+| `part_new DEST` / `part_install NAME DEST` / `part_drop` | Build a directory or bundle beside its destination, swap it in once complete |
+| `list_entries FILE` | Entries of a `--from`/`--exclude` file: comments, blanks and CR dropped |
+| `redact_url URL [path]` | A URL without its credentials, for the screen and reports |
 | `gh_list` / `gh_exists` | `gh issue\|pr list` and existence checks that tell an error from an empty answer |
 | `gh` (wrapper) | Refuses every write under `--dry-run`; declare new write commands in `gh_is_write` |
 | `tsv_fields` | TSV to `\x1f`, for rows with empty fields |
@@ -38,6 +41,7 @@ Defined at the top of `script.sh`. **Use them — do not re-implement.**
 | `scope_hint "scopes"` | One-shot `gh auth refresh` hint after a 403 |
 | `gh_api_retry` / `gh_api_try` / `gh_paginate` | API access with backoff and skip handling |
 | `require_scope delete_repo` | Token scope check (permissive when unknowable) |
+| `gh_repos OWNER [flags]` | `gh repo list` as JSON, past the 1000-result cap of GitHub's search, with a warning when it cannot |
 | `list_repos` / `resolve_repo_list` | Repo enumeration |
 | `hr` / `header "Title"` / `render_rows` / `write_output` | Output |
 | `git_mirror_clone` / `git_bundle_from_mirror` / `sha256_of` | Git and checksums |
@@ -53,6 +57,9 @@ These are binding on new commands and enforced by `test.sh` where possible.
 - **`done < file` or `done < <(…)`, never `… | while`** — a pipeline runs the loop in a subshell and loses every counter.
 - **No per-command `trap … EXIT`.** It would replace the global `tmp_cleanup` trap; allocate through `tmp_new` instead.
 - **Destructive commands** need `--dry-run`, a preview, and a confirmation whose text states the real count. Prefer the `unstar` review-then-execute loop (`--dry-run` writes a list, `--from` re-reads it) for anything irreversible.
+- **Act on what was shown.** Collect the targets once, print them, confirm, then act on that list — never query again after the prompt. Where GitHub offers it, pass the state that was listed (`--match-head-commit`, the branch SHA) so a target that moved is refused.
+- **`--from` obeys or refuses.** A filter that `--from` does not apply is an error, and the command printed after a dry run repeats every flag that shaped the list.
+- **Never remove what the command did not create.** A failed clone or download leaves the previous copy and its neighbours alone: use `part_new`/`part_install`.
 - **Fail safe.** Initialise a verdict to the *safe* value and only write the destructive one at the end of a fully resolved path. See `cmd_cleanup_forks_cheap_verdict`, which can never emit `DELETABLE`.
 - Use `gh` for all GitHub API interactions — never raw `curl` with tokens. Use `jq` for JSON.
 - Use GraphQL (`gh api graphql`) only when REST/`gh` cannot provide the data (starred repos with commit dates, fork divergence across branches, follower reciprocity).
@@ -91,13 +98,14 @@ These are binding on new commands and enforced by `test.sh` where possible.
 
 ## Testing
 
-`test.sh` holds the unit tests (all offline). It sources `script.sh` with `main "$@"` and the preflight checks neutralised by `sed`, then calls functions in-process. Suite 20 runs whole commands against a fake `gh`: use it for anything that writes, pages or can fail. CI runs it plus a `--help` smoke test per command.
+`test.sh` holds the unit tests (all offline). It sources `script.sh` with `main "$@"` and the preflight checks neutralised by `sed`, then calls functions in-process. Suites 20 and 21 run whole commands against a fake `gh` and `git`: use them for anything that writes, pages or can fail. A fixture named `X.next` replaces `X` once served, to test a state that changes while the prompt waits. A test must run the script, never a copy of its code. CI runs it plus a `--help` smoke test per command.
 
 Suite 10 is a set of grep-based invariants over the whole script: `bash -n`, `need_arg` on every `shift 2`, no lowercase locals in traps, no raw `read -rp`, a single `gh repo delete` call site, ISO date arithmetic only in `cutoff_date`, a usage function per command, and a pinned EXIT-trap count.
 
 ```bash
 bash -n script.sh
 ./test.sh
+/bin/bash ./test.sh    # macOS: the same suite under Bash 3.2
 ./script.sh --help
 ./script.sh <command> --help
 ./script.sh <command> --dry-run [required-flags]
@@ -114,5 +122,5 @@ bash -n script.sh
 - `gh` (GitHub CLI) — authenticated. Some commands need extra scopes and say so on their first 403: `delete_repo` (cleanup-forks), `read:packages`/`delete:packages` (packages), `notifications`, `user:follow` (follow-audit), `read:org`/`admin:org` (org-audit).
 - `jq` — JSON processor
 - `git` — for clone-org, mirror, backup
-- `bash` 4+ (`${var^}`, `declare -A`)
+- `bash` 3.2+ (macOS ships 3.2: no `${var^}`, no `declare -A`, no `mapfile`)
 - Standard POSIX tools (`mktemp`, `sort`, `grep`, `awk`, `base64`, etc.)

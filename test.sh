@@ -12,6 +12,7 @@ else
   SCRIPT_PATH="$SCRIPT_DIR/github-helpers"
 fi
 PASS=0 FAIL=0 TOTAL=0
+unset TMP_DIR E2E_FAIL E2E_ERROR
 
 RED=$'\033[0;31m' GREEN=$'\033[0;32m' YELLOW=$'\033[1;33m'
 BOLD=$'\033[1m' DIM=$'\033[2m' NC=$'\033[0m'
@@ -78,11 +79,13 @@ setup_env() {
   DRY_RUN=false
   NO_COLOR=1
   RED='' GREEN='' YELLOW='' CYAN='' BOLD='' DIM='' NC=''
-  declare -g -a REASONS=()
+  REASONS=()
 }
 
 # Source the script up to the main call (we override main/preflight_check)
 source_helpers() {
+  # Each sourcing makes its own temporary directory.
+  [ -z "${TMP_DIR:-}" ] || rm -rf "$TMP_DIR"
   # Override functions that would exit or require gh
   eval "$(sed '
     s/^main "\$@"$/# main "$@"/
@@ -255,71 +258,11 @@ echo ""
 # ── 4. DRY_RUN global isolation ──────────────────────────────────────────────
 echo -e "${BOLD}4. DRY_RUN global default${NC}"
 
-setup_env
-assert_eq "DRY_RUN starts false" "false" "$DRY_RUN"
-
-# After sourcing, DRY_RUN should still be false (shared state init)
+# Set by the script itself: setup_env would only read back its own value.
+DRY_RUN=unset AUTO_YES=unset VERBOSE=unset
 source_helpers
-assert_eq "DRY_RUN false after source" "false" "$DRY_RUN"
-
-echo ""
-
-# ── 5. Temp file cleanup (no unstar-repos.txt in non-dry-run) ────────────────
-echo -e "${BOLD}5. OUT_FILE not created in non-dry-run mode${NC}"
-
-# We mirror the script's RESULTFILE logic:
-#   if DRY_RUN or SAVE_LIST → use OUT_FILE
-#   else → use temp file
-result_file_logic() {
-  if $DRY_RUN || $SAVE_LIST; then
-    RESULTFILE="$OUT_FILE"
-  else
-    RESULTFILE=$(mktemp)
-  fi
-}
-
+assert_eq "DRY_RUN, AUTO_YES and VERBOSE start false" "false false false" "$DRY_RUN $AUTO_YES $VERBOSE"
 setup_env
-DRY_RUN=true
-OUT_FILE="/tmp/test-unstar-dry-$$.txt"
-result_file_logic
-assert_eq "dry-run: RESULTFILE equals OUT_FILE" "$OUT_FILE" "$RESULTFILE"
-
-setup_env
-DRY_RUN=false
-OUT_FILE="/tmp/test-unstar-nodry-$$.txt"
-result_file_logic
-[ "$RESULTFILE" != "$OUT_FILE" ] && temp_ok=0 || temp_ok=1
-assert_exit_code "non-dry-run: RESULTFILE is a temp file (not OUT_FILE)" 0 $temp_ok
-rm -f "$RESULTFILE"
-
-setup_env
-DRY_RUN=false
-SAVE_LIST=true
-OUT_FILE="/tmp/test-unstar-savelist-$$.txt"
-result_file_logic
-assert_eq "--save-list: RESULTFILE equals OUT_FILE" "$OUT_FILE" "$RESULTFILE"
-
-setup_env
-DRY_RUN=false
-SAVE_LIST=false
-OUT_FILE="/tmp/test-unstar-nosave-$$.txt"
-result_file_logic
-[ "$RESULTFILE" != "$OUT_FILE" ] && temp_ok=0 || temp_ok=1
-assert_exit_code "no --save-list: RESULTFILE is temp" 0 $temp_ok
-rm -f "$RESULTFILE"
-
-echo ""
-
-# ── 6. base64 encoding (no line wrapping) ────────────────────────────────────
-echo -e "${BOLD}6. base64 encoding (macOS line wrapping fix)${NC}"
-
-# Simulate what the script does: large content should produce single-line base64
-test_content=$(head -c 200 /dev/urandom | base64 | tr -d '\n')
-encoded=$(echo -n "$test_content" | base64 | tr -d '\n')
-line_count=$(echo "$encoded" | wc -l | tr -d ' ')
-assert_eq "base64 output is single line" "1" "$line_count"
-has_newline=$(echo -n "$encoded" | tr -cd '\n' | wc -c | tr -d ' ')
-assert_eq "base64 output has no embedded newlines" "0" "$has_newline"
 
 echo ""
 
@@ -352,25 +295,6 @@ setup_env
 cmd_unstar_parse_args --from "$tmpfile"
 assert_eq "--from with existing file succeeds" "$tmpfile" "$FROM_FILE"
 rm -f "$tmpfile"
-
-echo ""
-
-# ── 9. Pipe subshell fix verification ────────────────────────────────────────
-echo -e "${BOLD}9. Process substitution preserves counters${NC}"
-
-# Simulate the fixed pattern: while ... done < <(echo ... | ...)
-count=0
-while IFS= read -r line; do
-  count=$((count + 1))
-done < <(printf '%s\n' "a" "b" "c")
-assert_eq "process substitution counter works" "3" "$count"
-
-# Verify the OLD broken pattern would lose the counter
-count=0
-printf '%s\n' "a" "b" "c" | while IFS= read -r line; do
-  count=$((count + 1))
-done
-assert_eq "pipe subshell counter stays 0 (verifying the bug)" "0" "$count"
 
 echo ""
 
@@ -541,7 +465,8 @@ OLDC="2026-06-01T00:00:00Z"   # created before the window
 NEWC="2026-09-10T00:00:00Z"   # created inside it
 # node <typename> <login> <author typename> <association> <created> <updated> [extra json]
 node() {
-  jq -nc --arg t "$1" --arg l "$2" --arg at "$3" --arg as "$4" --arg c "$5" --arg u "$6" --argjson x "${7:-{\}}" '
+  local extra="${7:-}"
+  jq -nc --arg t "$1" --arg l "$2" --arg at "$3" --arg as "$4" --arg c "$5" --arg u "$6" --argjson x "${extra:-null}" '
     { __typename: $t, number: 1, title: "t", url: "https://x/\($l)/\($c)",
       createdAt: $c, updatedAt: $u, authorAssociation: $as,
       repository: {nameWithOwner: "me/r", isFork: false, isArchived: false},
@@ -706,7 +631,8 @@ BCUT="2026-06-01T00:00:00Z"
 # bref <name> <sha> <date> <compare.aheadBy> <compare.behindBy> [extra json]
 # compare() runs FROM the branch: behindBy is the branch's own commits.
 bref() {
-  jq -nc --arg n "$1" --arg s "$2" --arg d "$3" --argjson a "$4" --argjson b "$5" --argjson x "${6:-{\}}" '
+  local extra="${6:-}"
+  jq -nc --arg n "$1" --arg s "$2" --arg d "$3" --argjson a "$4" --argjson b "$5" --argjson x "${extra:-null}" '
     { name: $n, branchProtectionRule: null,
       target: {oid: $s, committedDate: $d, author: {user: {login: "me"}}},
       compare: {aheadBy: $a, behindBy: $b},
@@ -823,7 +749,7 @@ checked=$(printf '%s' "$ROWS" | cmd_cleanup_branches_reverify "$list_file" "MERG
 assert_eq "an unchanged branch is kept (# in its name is not a comment)" "feat/a#1" "$(printf '%s' "$checked" | jq -r '.keep | map(.branch) | join(",")')"
 assert_eq "a branch whose SHA moved is skipped" "changed since the dry run" \
   "$(printf '%s' "$checked" | jq -r '.skip[] | select(.[0] == "me/r:moved") | .[1]')"
-assert_match "a branch that got an open PR is skipped" '^now OPEN_PR' \
+assert_match "a branch that got an open PR is skipped" '^was MERGED, now OPEN_PR' \
   "$(printf '%s' "$checked" | jq -r '.skip[] | select(.[0] == "me/r:reopened") | .[1]')"
 assert_match "a branch that disappeared is skipped (CRLF tolerated)" 'gone' \
   "$(printf '%s' "$checked" | jq -r '.skip[] | select(.[0] == "me/r:gone") | .[1]')"
@@ -905,12 +831,12 @@ assert_eq "filters are ANDed" "" "$(psel true true '' '' '')"
 # The list --dry-run writes is the list --from reads back, comments and all.
 list_file=$(mktemp)
 {
-  printf '%s' "$PKGS" | cmd_packages_classify | cmd_packages_select false false '' '^(phone|swarmdeck/)' '' | cmd_packages_list_lines
-  printf '# a comment\n\nnuget/Some.Pkg   # kept by hand\r\nbogus/x\nnoslash\n'
+  printf '%s' "$PKGS" | cmd_packages_classify | cmd_packages_select false false '' '^(phone|swarmdeck/)' '' | cmd_packages_list_lines orgs/acme
+  printf '# a comment\n\nusers/me/npm/@me/tool\nnuget/Some.Pkg   # kept by hand\r\nbogus/x\norgs/acme/bogus/x\nnoslash\n'
 } > "$list_file"
-assert_match "list lines say what each one is" '^container/phone-torrent  # mismatch · public · me/swarmdeck · 0 version\(s\) · updated 2026-10-04$' "$(head -1 "$list_file")"
-assert_eq "--from reads TYPE/NAME, a slash in the name kept, junk and comments dropped" \
-  "container phone-torrent|container swarmdeck/server|nuget Some.Pkg" \
+assert_match "list lines say what each one is" '^orgs/acme/container/phone-torrent  # mismatch · public · me/swarmdeck · 0 version\(s\) · updated 2026-10-04$' "$(head -1 "$list_file")"
+assert_eq "--from reads OWNER/TYPE/NAME, a slash in the name kept, junk and comments dropped" \
+  "orgs/acme container phone-torrent|orgs/acme container swarmdeck/server|users/me npm @me/tool|- nuget Some.Pkg" \
   "$(cmd_packages_parse_list "$list_file" | tr '\t' ' ' | paste -sd'|' -)"
 rm -f "$list_file"
 # Parser
@@ -936,6 +862,8 @@ assert_exit_code "packages --untouched rejects 0" 1 $rc
 assert_exit_code "packages --match rejects an invalid regex" 1 $rc
 (cmd_packages_parse_args --mismatch --format json --delete) &>/dev/null && rc=0 || rc=1
 assert_exit_code "packages --format is for reports, not deletions" 1 $rc
+(cmd_packages_parse_args --from "$SCRIPT_PATH" --match x) &>/dev/null && rc=0 || rc=1
+assert_exit_code "packages --from refuses filters it would ignore" 1 $rc
 (cmd_packages_parse_args --from "/tmp/nonexistent-packages-$$") &>/dev/null && rc=0 || rc=1
 assert_exit_code "packages --from rejects a missing file" 1 $rc
 pk_reset
@@ -1183,21 +1111,24 @@ cat > "$E2E/bin/gh" <<'FAKE_GH'
 # Answers GET from $E2E/data/<path with _>.json, cut to per_page unless
 # --paginate; logs every write in $E2E/log. Like gh, prints the error body on
 # stdout. E2E_FAIL (regex on "METHOD path" or the command) answers E2E_ERROR.
+# A file named X.next replaces X once X has been served: the state of GitHub
+# changing while a prompt waits. The fields sent are kept in $E2E/fields.
 fail() { printf '{"message":"%s"}' "${1%% (*}"; echo "gh: $1" >&2; exit 1; }
 broken() { [ -n "${E2E_FAIL:-}" ] && [[ "$1" =~ $E2E_FAIL ]]; }
 slice() { jq -c --argjson n "$2" 'if type == "array" then .[:$n]
   else with_entries(if (.value | type) == "array" then .value |= .[:$n] else . end) end' "$1"; }
 answer() { if [ -n "$1" ]; then jq -r "$1"; else cat; fi; }
+served() { if [ -f "$1.next" ]; then mv "$1.next" "$1"; fi; }
 [ "$1" = auth ] && { echo token; exit 0; }
 if [ "$1" = api ]; then
-  shift; method="" path="" jq="" n=30 all=false fields=false headers=false
+  shift; method="" path="" jq="" n=30 all=false fields=false headers=false raw=false
   while [ $# -gt 0 ]; do
     case "$1" in
       -X|--method) method="$2"; shift 2 ;;
       -q|--jq) jq="$2"; shift 2 ;;
-      -f|-F) fields=true; shift 2 ;;
-      --input) fields=true; cat >/dev/null; shift 2 ;;
-      -H) shift 2 ;;
+      -f|-F) fields=true; printf '%s\n' "$2" >> "$E2E/fields"; shift 2 ;;
+      --input) fields=true; cat >> "$E2E/fields"; shift 2 ;;
+      -H) case "$2" in *octet-stream*) raw=true ;; esac; shift 2 ;;
       --paginate) all=true; shift ;;
       -i) headers=true; shift ;;
       -*) shift ;;
@@ -1209,28 +1140,64 @@ if [ "$1" = api ]; then
   fi
   broken "$method $path" && fail "${E2E_ERROR:-Server Error (HTTP 502)}"
   $headers && { echo "X-Oauth-Scopes: repo, delete_repo, read:packages, delete:packages"; exit 0; }
-  if [ "$path" = graphql ]; then answer "$jq" < "$E2E/data/graphql.json"; exit; fi
+  if [ "$path" = graphql ]; then answer "$jq" < "$E2E/data/graphql.json"; served "$E2E/data/graphql.json"; exit; fi
   if [ "$method" != GET ]; then echo "$method $path" >> "$E2E/log"; exit 0; fi
   file="${path%%\?*}"; file="$E2E/data/${file//\//_}.json"
   [ -f "$file" ] || fail "Not Found (HTTP 404)"
+  if $raw; then cat "$file"; exit; fi   # a release asset, whatever it holds
   [[ "$path" =~ per_page=([0-9]+) ]] && n="${BASH_REMATCH[1]}"
   $all && n=100000
   slice "$file" "$n" | answer "$jq"
+  served "$file"
   exit
 fi
 broken "$1 $2" && { echo "gh: Server Error (HTTP 502)" >&2; exit 1; }
 case "$1 $2" in
-  "repo list"|"pr list"|"issue list")
-    file="$E2E/data/$1_$2.json" jq="" n=30
+  "repo clone") mkdir -p "$4" && echo ref > "$4/HEAD" ;;
+  "repo view"|"repo list"|"pr list"|"issue list")
+    file="$E2E/data/$1_$2.json" jq="" n=30 search=false
     while [ $# -gt 0 ]; do
-      case "$1" in --limit) n="$2" ;; -q|--jq) jq="$2" ;; esac
+      case "$1" in
+        --limit) n="$2" ;;
+        -q|--jq) jq="$2" ;;
+        --repo) other="${file%.json}.${2//\//_}.json"; [ ! -f "$other" ] || file="$other" ;;
+        --archived|--no-archived|--language|--topic|--label) search=true ;;
+      esac
       shift
     done
-    slice "$file" "$n" | answer "$jq" ;;
+    # The real gh answers these through GitHub's search, 1000 results at most.
+    if $search && [ "$n" -gt 1000 ]; then n=1000; fi
+    slice "$file" "$n" | answer "$jq"
+    served "$file" ;;
   *) echo "$*" >> "$E2E/log" ;;
 esac
 FAKE_GH
-chmod +x "$E2E/bin/gh"
+# A fake git: a clone is a directory with a HEAD file, a bundle a file.
+# E2E_GIT_FAIL (regex on the arguments) makes it fail with E2E_GIT_ERROR.
+cat > "$E2E/bin/git" <<'FAKE_GIT'
+#!/usr/bin/env bash
+while :; do case "$1" in -c) shift 2 ;; -C) dir="$2"; shift 2 ;; *) break ;; esac; done
+if [ -n "${E2E_GIT_FAIL:-}" ] && [[ "$*" =~ $E2E_GIT_FAIL ]]; then
+  echo "${E2E_GIT_ERROR:-fatal: the remote end hung up}" >&2; exit 128
+fi
+case "$1" in
+  clone)
+    for last in "$@"; do :; done
+    case "$*" in *.wiki.git*) echo "remote: Repository not found." >&2; exit 128 ;; esac
+    mkdir -p "$last" && echo ref > "$last/HEAD" ;;
+  for-each-ref) echo "abc refs/heads/main" ;;
+  bundle) echo "bundle of $dir" > "$3" ;;
+  push) echo "git $*" >> "$E2E/log" ;;
+esac
+FAKE_GIT
+# A base64 that wraps its lines, as GNU coreutils does.
+cat > "$E2E/bin/base64" <<'FAKE_BASE64'
+#!/usr/bin/env bash
+PATH="${PATH#*:}" base64 "$@" | fold -w 76
+echo
+FAKE_BASE64
+chmod +x "$E2E/bin/gh" "$E2E/bin/git" "$E2E/bin/base64"
+mkdir -p "$E2E/tmp" "$E2E/home"
 
 old="2020-01-01T00:00:00Z"
 echo '{"login":"me"}' > "$E2E/data/user.json"
@@ -1238,8 +1205,9 @@ jq -n --arg d "$old" '[range(2) | {nameWithOwner: "me/r\(.)", name: "r\(.)", pus
   licenseInfo: {spdxId: "MIT", name: "MIT"}, primaryLanguage: {name: "Go"}, repositoryTopics: [{name: "t"}],
   defaultBranchRef: {name: "main"}}]' > "$E2E/data/repo_list.json"
 jq -n --arg d "$old" '[{number: 1, headRefName: "develop", isCrossRepository: true}, {number: 2, headRefName: "topic", isCrossRepository: false}]
-  | map(. + {title: "t", updatedAt: $d, isDraft: false})' > "$E2E/data/pr_list.json"
-jq -n --arg d "$old" '[range(250) | {number: (. + 1), title: "t", updatedAt: $d}]' > "$E2E/data/issue_list.json"
+  | map(. + {title: "t", updatedAt: $d, isDraft: false, headRefOid: "s1", labels: []})' > "$E2E/data/pr_list.json"
+echo '{"object":{"sha":"s1"}}' > "$E2E/data/repos_me_r0_git_ref_heads_topic.json"
+jq -n --arg d "$old" '[range(250) | {number: (. + 1), title: "t", updatedAt: $d, labels: []}]' > "$E2E/data/issue_list.json"
 echo '[{"name":"bug","color":"f00","description":""},{"name":"docs","color":"0f0","description":""}]' > "$E2E/data/repos_me_r0_labels.json"
 jq -n --arg d "$old" '[{name: "app", package_type: "container", visibility: "public", created_at: $d, updated_at: $d}]' > "$E2E/data/users_me_packages.json"
 jq -n '[range(130) | {id: ., name: "v\(.)", created_at: "2020-01-01T00:\(. / 60 | floor | tostring | if length < 2 then "0" + . else . end):\(. % 60 | tostring | if length < 2 then "0" + . else . end)Z"}]' \
@@ -1258,14 +1226,15 @@ for r in r0 r1; do
 done
 echo "a/b" > "$E2E/work/stars.txt"
 echo "abc123" > "$E2E/work/gists.txt"
-echo "container/app" > "$E2E/work/packages.txt"
+echo "users/me/container/app" > "$E2E/work/packages.txt"
 echo "someone" > "$E2E/work/follows.txt"
 
-# e2e <args...> — sets output, rc and writes (number of writes sent).
+# e2e <args...> — sets output, rc and writes (number of writes sent). Runs under
+# the shell that runs this file, so `/bin/bash ./test.sh` tests Bash 3.2.
 e2e() {
-  : > "$E2E/log"
-  output=$(cd "$E2E/work" && E2E="$E2E" PATH="$E2E/bin:$PATH" GH_RETRY_SLEEP=0 GH_RETRY_MAX=2 NO_COLOR=1 \
-    bash "$SCRIPT_PATH" "$@" 2>&1 </dev/null) && rc=0 || rc=$?
+  : > "$E2E/log"; : > "$E2E/fields"
+  output=$(cd "$E2E/work" && E2E="$E2E" HOME="$E2E/home" TMPDIR="$E2E/tmp" PATH="$E2E/bin:$PATH" GH_RETRY_SLEEP=0 GH_RETRY_MAX=2 NO_COLOR=1 \
+    "$BASH" "$SCRIPT_PATH" "$@" 2>&1 </dev/null) && rc=0 || rc=$?
   writes=$(count_lines "$E2E/log")
 }
 
@@ -1386,6 +1355,268 @@ jq -n '{full_name: "me/fork", default_branch: "trunk", archived: false, parent: 
 e2e sync-forks --repo me/fork --dry-run
 assert_match "sync-forks --repo reads the default branch" "WOULD SYNC me/fork .trunk <- up/fork" "$output"
 
+echo ""
+# ── 21. The script does what it showed, and nothing else ────────────────────
+echo -e "${BOLD}21. exact selections, kept data, complete reports${NC}"
+
+# run_printed <pattern> — runs the command the last output told the user to run.
+run_printed() {
+  local cmd
+  cmd=$(printf '%s\n' "$output" | sed -n "s/^ *github-helpers \($1.*\)/\1/p" | tail -n 1)
+  # shellcheck disable=SC2086
+  eval "e2e $cmd $2"
+}
+
+# unstar: the list goes to --out only when asked for, and the counters survive
+# the loops that fill them.
+jq -n --arg d "$old" '{data: {user: {starredRepositories: {totalCount: 3, pageInfo: {hasNextPage: false}, edges:
+  [["a/one", true], ["a/two", true], ["a/three", false]] | map({node: {nameWithOwner: .[0], pushedAt: $d, isArchived: .[1], defaultBranchRef: null}})}}}}' \
+  > "$E2E/data/graphql.json"
+e2e unstar --archived -y
+assert_eq "unstar without --save-list writes no list" "2 writes, no list" \
+  "${writes} writes, $([ -e "$E2E/work/unstar-repos.txt" ] && echo list || echo no list)"
+assert_match "unstar counts what it did" "Unstarred: 2.*Failed: 0" "$output"
+e2e unstar --archived --out kept.txt -y
+assert_eq "unstar --out saves the list" "a/one a/two" "$(paste -sd' ' - < "$E2E/work/kept.txt")"
+e2e unstar --archived --dry-run
+assert_eq "unstar --dry-run saves the list and unstars nothing" "0 writes: a/one a/two" \
+  "${writes} writes: $(paste -sd' ' - < "$E2E/work/unstar-repos.txt")"
+e2e unstar --from unstar-repos.txt --not-archived -y
+assert_eq "unstar --from refuses filters it would ignore" "0 writes, exit 1" "${writes} writes, exit ${rc}"
+
+# File contents go to the API as one line, whatever base64 does.
+mv "$E2E/data/repos_me_r0.json" "$E2E/work/r0.json"
+jq '.[:1]' "$E2E/data/repo_list.json" > "$E2E/data/one.json" && mv "$E2E/data/repo_list.json" "$E2E/work/" && mv "$E2E/data/one.json" "$E2E/data/repo_list.json"
+e2e dependabot-enable --ecosystems gomod,github-actions -y
+assert_eq "dependabot-enable sends its file on a single base64 line" "version: 2, 2 fields" \
+  "$(sed -n 's/^content=//p' "$E2E/fields" | jq -Rr '@base64d' | head -n 1), $(count_lines "$E2E/fields") fields"
+mv "$E2E/work/repo_list.json" "$E2E/data/"; mv "$E2E/work/r0.json" "$E2E/data/repos_me_r0.json"
+
+# packages: the list says whose package it is.
+jq -n --arg d "$old" '[{name: "app", package_type: "container", visibility: "public", created_at: $d, updated_at: $d}]' > "$E2E/data/orgs_team_packages.json"
+echo '[{"id":1}]' > "$E2E/data/orgs_team_packages_container_app_versions.json"
+e2e packages --org team --type container --orphaned --delete --dry-run
+run_printed packages -y
+assert_eq "packages --from deletes the package of the listed owner" "DELETE orgs/team/packages/container/app" "$(cat "$E2E/log")"
+e2e packages --from packages.txt -y
+assert_eq "packages --from deletes your own through /user" "DELETE user/packages/container/app" "$(cat "$E2E/log")"
+echo "container/app  # an old list" > "$E2E/work/old-packages.txt"
+e2e packages --from old-packages.txt -y
+assert_eq "packages refuses a list without owners" "0 writes, exit 1" "${writes} writes, exit ${rc}"
+assert_match "and says how to use it" "does not say who owns container/app. Add --user NAME or --org NAME" "$output"
+e2e packages --from old-packages.txt --org team -y
+assert_eq "packages reads an old list when told its owner" "DELETE orgs/team/packages/container/app" "$(cat "$E2E/log")"
+e2e packages --from packages.txt --org team -y
+assert_eq "packages refuses an owner the list contradicts" "0 writes, exit 1" "${writes} writes, exit ${rc}"
+
+# release-cleanup: a release published while the prompt waits is not deleted.
+jq -n '[{id: 1, tag_name: "v1", created_at: "2020-01-01T00:00:00Z"}, {id: 2, tag_name: "v2", created_at: "2020-01-02T00:00:00Z"}]' > "$E2E/data/repos_me_x_releases.json"
+jq '. + [{id: 3, tag_name: "v3", created_at: "2020-01-03T00:00:00Z"}]' "$E2E/data/repos_me_x_releases.json" > "$E2E/data/repos_me_x_releases.json.next"
+e2e release-cleanup --repo me/x --keep 1 -y
+assert_eq "release-cleanup deletes the releases it listed" "DELETE repos/me/x/releases/1" "$(cat "$E2E/log")"
+e2e release-cleanup --repo me/x --keep 1
+assert_match "release-cleanup lists them before asking" "v2 .*v1 " "$(printf '%s' "$output" | tr '\n' ' ')"
+
+# pr-cleanup and stale-issues list before asking, then act on that list.
+cp "$E2E/data/pr_list.json" "$E2E/work/pr_list.json"
+jq 'map(.number += 10)' "$E2E/work/pr_list.json" > "$E2E/data/pr_list.json.next"
+e2e pr-cleanup --repo me/r0 --close -y
+assert_eq "pr-cleanup closes the pull requests it listed" "pr close 1 --repo me/r0,pr close 2 --repo me/r0" "$(paste -sd, - < "$E2E/log")"
+cp "$E2E/work/pr_list.json" "$E2E/data/pr_list.json"
+e2e pr-cleanup --repo me/r0 --close
+assert_match "pr-cleanup shows them before asking" "#1 .*#2 .*Cancelled" "$(printf '%s' "$output" | tr '\n' ' ')"
+e2e stale-issues --repo me/r0 --type pr --close
+assert_match "stale-issues shows them before asking" "#1.*#2.*Cancelled" "$(printf '%s' "$output" | tr '\n' ' ')"
+echo '{"object":{"sha":"pushed-since"}}' > "$E2E/data/repos_me_r0_git_ref_heads_topic.json"
+e2e pr-cleanup --repo me/r0 --close --delete-branch -y
+assert_eq "pr-cleanup keeps a branch that moved since it was listed" "0" "$(grep -c DELETE "$E2E/log" || true)"
+
+# An empty first repository does not end the sweep.
+echo '[]' > "$E2E/data/pr_list.me_r0.json"
+e2e pr-cleanup --user me --close --dry-run
+assert_eq "pr-cleanup goes past a repository without stale PRs" "exit 0, me/r1 #1" \
+  "exit ${rc}, $(printf '%s\n' "$output" | sed -n '/me\/r1/,$p' | tr '\n' ' ' | sed -E 's/^ *(me\/r1).*WOULD CLOSE (#1) .*/\1 \2/')"
+rm "$E2E/data/pr_list.me_r0.json"
+
+# Past 10,000 issues, and past the 1000 results of GitHub's search.
+cp "$E2E/data/issue_list.json" "$E2E/work/"
+jq -nc --arg d "$old" '[range(10001) | {number: (. + 1), title: "t", labels: [{name: "Bug"}],
+  updatedAt: (if . == 10000 then $d else "2999-01-01T00:00:00Z" end)}]' > "$E2E/data/issue_list.json"
+e2e stale-issues --repo me/r0 --type issue --close --dry-run
+assert_match "stale-issues reads past 10000 issues" "WOULD CLOSE #10001" "$output"
+e2e stale-issues --repo me/r0 --type issue --label bug --close --dry-run
+assert_match "stale-issues --label reads past the search cap" "WOULD CLOSE #10001" "$output"
+e2e stale-issues --repo me/r0 --type issue --label other --close --dry-run
+assert_eq "stale-issues --label still filters" "0" "$(printf '%s\n' "$output" | grep -c 'WOULD CLOSE' || true)"
+mv "$E2E/work/issue_list.json" "$E2E/data/"
+cp "$E2E/data/repo_list.json" "$E2E/work/"
+jq -nc '[range(1200) | {nameWithOwner: "me/r\(.)", isArchived: (. < 100)}]' > "$E2E/data/repo_list.json"
+repos_seen() { (export E2E PATH="$E2E/bin:$PATH"; gh_repos me --source "$@" 2>&1) | tail -n "${LAST:-1}"; }
+assert_eq "every active repo is listed past the search cap" "1100" "$(repos_seen --no-archived | jq length)"
+assert_eq "--limit applies after the archive filter" "1050 me/r100" "$(repos_seen --no-archived --limit 1050 | jq -r '"\(length) \(.[0].nameWithOwner)"')"
+assert_match "a list cut by GitHub's search is reported" "stops at 1000" "$(LAST=2 repos_seen --no-archived --language Go)"
+assert_match "a list cut by --limit is reported" "limited to 500 repos" "$(LAST=2 repos_seen --no-archived --limit 500)"
+mv "$E2E/work/repo_list.json" "$E2E/data/"
+
+# cleanup-branches: the listed verdict is part of what was approved.
+branch_state() { # <sha> <behindBy> <pr state>
+  jq -n --arg sha "$1" --argjson ahead "$2" --arg pr "$3" '{data: {r0: {nameWithOwner: "me/r0", pullRequests: {totalCount: 0, nodes: []},
+    refs: {totalCount: 1, nodes: [{name: "old", branchProtectionRule: null, target: {oid: $sha, committedDate: "2020-01-01T00:00:00Z", author: null},
+      compare: {aheadBy: 1, behindBy: $ahead}, associatedPullRequests: {nodes: [{number: 7, url: "u", state: $pr, headRefOid: $sha}]}}]}}}}'
+}
+echo '{"object":{"sha":"s1"}}' > "$E2E/data/repos_me_r0_git_ref_heads_old.json"
+branch_state s1 0 MERGED > "$E2E/data/graphql.json"
+e2e cleanup-branches --repo me/r0 --strict --dry-run
+assert_match "the printed command keeps --strict" "cleanup-branches --strict --from" "$output"
+e2e cleanup-branches --from cleanup-branches.txt -y
+assert_eq "cleanup-branches --from deletes an unchanged branch" "DELETE repos/me/r0/git/refs/heads/old" "$(cat "$E2E/log")"
+branch_state s1 3 CLOSED > "$E2E/data/graphql.json"
+e2e cleanup-branches --from cleanup-branches.txt -y
+assert_eq "cleanup-branches --from keeps a branch whose verdict changed" "0" "$writes"
+assert_match "and says what changed" "was MERGED, now PR_CLOSED" "$output$(e2e cleanup-branches --from cleanup-branches.txt -y -v; echo "$output")"
+branch_state s1 0 MERGED > "$E2E/data/graphql.json"
+e2e cleanup-branches --from cleanup-branches.txt --repo me/other -y
+assert_eq "cleanup-branches --from honours --repo" "0" "$writes"
+echo '{"object":{"sha":"s2"}}' > "$E2E/data/repos_me_r0_git_ref_heads_old.json"
+e2e cleanup-branches --from cleanup-branches.txt -y
+assert_eq "cleanup-branches keeps a branch pushed to while the prompt waited" "0" "$writes"
+
+# follow-audit: the whitelist holds with --from, whoever edited the files.
+printf 'someone\r\n@Friend\nother # why not\n' > "$E2E/work/follows.txt"
+printf '# keep\r\n@SomeOne\r\nfriend\r\n' > "$E2E/work/keep.txt"
+e2e follow-audit --from follows.txt --exclude keep.txt -y
+assert_eq "follow-audit --from never unfollows an excluded login" "DELETE user/following/other" "$(cat "$E2E/log")"
+e2e follow-audit --from follows.txt --limit 1 -y
+assert_eq "follow-audit --from refuses filters it would ignore" "0 writes, exit 1" "${writes} writes, exit ${rc}"
+e2e gist --from gists.txt --empty -y
+assert_eq "gist --from refuses filters it would ignore" "0 writes, exit 1" "${writes} writes, exit ${rc}"
+
+# cleanup-forks --no-verify: shown, counted and deleted are the same list.
+printf '# a comment\nme/a  # note\n\nme/b\n' > "$E2E/work/forks.txt"
+e2e cleanup-forks --from forks.txt --no-verify -y
+assert_eq "cleanup-forks --no-verify deletes the listed names" "repo delete me/a --yes,repo delete me/b --yes" "$(paste -sd, - < "$E2E/log")"
+assert_match "and shows them" " me/a.* me/b" "$(printf '%s' "$output" | tr '\n' ' ')"
+
+# notifications: --limit limits what is marked, and so does the listing time.
+jq -n --arg d "$old" '[range(3) | {id: "\(.)", reason: "mention", unread: true, updated_at: $d, subject: {type: "Issue", title: "t"}, repository: {full_name: "me/r"}}]' > "$E2E/data/notifications.json"
+e2e notifications --mark-read --limit 2 -y
+assert_eq "notifications --limit marks only what it listed" "PATCH notifications/threads/0,PATCH notifications/threads/1" "$(paste -sd, - < "$E2E/log")"
+assert_match "and says it was cut" "limited to 2 of 3" "$output"
+e2e notifications --mark-read -y
+assert_eq "notifications marks a full list in one request" "PUT notifications" "$(cat "$E2E/log")"
+
+# bulk-merge: GitHub refuses the merge if the PR moved since it was listed.
+jq 'map(. + {mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", title: "Bump a from 1.0.0 to 1.0.1"}) | .[:1]' "$E2E/work/pr_list.json" > "$E2E/data/pr_list.json"
+e2e bulk-merge --repo me/r0 -y
+assert_eq "bulk-merge merges the commit it listed" "pr merge 1 --repo me/r0 --squash --match-head-commit s1" "$(cat "$E2E/log")"
+cp "$E2E/work/pr_list.json" "$E2E/data/pr_list.json"
+
+# download and mirror never remove what they did not create.
+echo '{"nameWithOwner":"me/x","visibility":"PUBLIC","diskUsage":1}' > "$E2E/data/repo_view.json"
+mkdir -p "$E2E/work/d/me/x.part"; echo unsaved > "$E2E/work/d/me/x.part/notes"
+export E2E_GIT_FAIL='^clone'
+e2e download --repo me/x --checkout --dir d -y
+assert_eq "download keeps a neighbour named like its old temporary folder" "exit 2, unsaved" "exit ${rc}, $(cat "$E2E/work/d/me/x.part/notes" 2>&1)"
+assert_eq "and leaves nothing of a failed clone" "x.part" "$(ls -A "$E2E/work/d/me")"
+unset E2E_GIT_FAIL
+e2e download --repo me/x --checkout --dir d -y
+assert_eq "download moves a complete clone into place" "x x.part" "$(ls -A "$E2E/work/d/me" | paste -sd' ' -)"
+
+mkdir -p "$E2E/work/m/r0.git"; echo mine > "$E2E/work/m/r0.git/HEAD"
+jq '. + {name: "r0"}' "$E2E/data/repos_me_r0.json" > "$E2E/work/r0.json" && mv "$E2E/work/r0.json" "$E2E/data/repos_me_r0.json"
+E2E_FAIL='^repo clone'; export E2E_FAIL
+e2e mirror --repo me/r0 --dir m --target 'git@example.invalid:org/{name}.git' -y
+assert_eq "mirror keeps an existing repository and reports the failure" "exit 2, mine" "exit ${rc}, $(cat "$E2E/work/m/r0.git/HEAD" 2>&1)"
+unset E2E_FAIL
+e2e mirror --repo me/r0 --dir m --target 'https://bot:DUMMY@example.invalid/org/{name}.git' -y
+assert_eq "mirror pushes, and keeps it all the same" "exit 0, git push --mirror https://bot:DUMMY@example.invalid/org/r0.git, mine, r0.git" \
+  "exit ${rc}, $(cat "$E2E/log"), $(cat "$E2E/work/m/r0.git/HEAD"), $(ls -A "$E2E/work/m")"
+assert_eq "mirror keeps the credentials of its target off the screen" "0" "$(printf '%s' "$output" | grep -c DUMMY || true)"
+
+# webhook-audit: a URL can be a credential, and any 2xx is a success.
+jq -n '[{id: 5, active: true, config: {url: "https://user:DUMMY@x.test/a?token=DUMMY&plain#DUMMY"}, events: ["push"], last_response: {code: 204}},
+        {id: 6, active: true, config: {url: "https://x.test/b"}, events: [], last_response: {code: 500}},
+        {id: 7, active: false, config: {url: "https://x.test/c"}, events: [], last_response: {code: 200}},
+        {id: 8, active: true, config: {url: "https://x.test/d"}, events: [], last_response: {code: null}}]' > "$E2E/data/repos_me_h_hooks.json"
+e2e webhook-audit --repo me/h -v
+assert_eq "webhook-audit prints no credential" "0" "$(printf '%s' "$output" | grep -c DUMMY || true)"
+assert_match "webhook-audit still names the endpoint" "https://[*]{3}@x.test/a[?]token=[*]{3}&[*]{3}#[*]{3}" "$output"
+assert_match "webhook-audit counts a 204 as a success" "Inactive/failing: +2" "$output"
+assert_eq "a Slack URL is masked after /services/" "https://hooks.slack.com/services/***/***/***" "$(redact_url https://hooks.slack.com/services/T0/B0/abc path)"
+assert_eq "a long random segment is masked" "https://x.test/v1/***/run" "$(redact_url https://x.test/v1/a1b2c3d4e5f6a7b8c9d0/run path)"
+assert_eq "an ordinary path stays readable" "https://ci.test:8443/generic-webhook-trigger/invoke" "$(redact_url https://ci.test:8443/generic-webhook-trigger/invoke path)"
+assert_eq "an SSH target is left as it is" "git@gitlab.com:org/{name}.git" "$(redact_url 'git@gitlab.com:org/{name}.git')"
+
+# activity-report: both dates count, and a partial search says so.
+cp "$E2E/data/repo_list.json" "$E2E/work/"
+echo '[{"nameWithOwner":"me/a","pushedAt":"2025-06-30T22:00:00Z"},{"nameWithOwner":"me/b","pushedAt":"2026-01-05T00:00:00Z"},{"nameWithOwner":"me/c","pushedAt":"2025-01-01T00:00:00Z"}]' > "$E2E/data/repo_list.json"
+echo '{"total_count":4,"incomplete_results":true}' > "$E2E/data/search_issues.json"
+report() { (cd "$E2E/work" && E2E="$E2E" PATH="$E2E/bin:$PATH" "$BASH" "$SCRIPT_PATH" activity-report --since 2025-06-01 --until 2025-06-30 "$@" 2>"$E2E/err"); }
+assert_eq "activity-report respects --until and flags partial results" '{"total":3,"active":1,"pushed_later":1} true 4' \
+  "$(report --format json | jq -r '"\(.repos | tojson) \(.incomplete_results) \(.pull_requests.opened)"')"
+assert_match "and warns about them" "counts are too low" "$(cat "$E2E/err")"
+echo '{"total_count":4,"incomplete_results":false}' > "$E2E/data/search_issues.json"
+assert_eq "activity-report is silent about a complete search" "incomplete_results,false|" "$(report --format csv | tail -n 1)|$(cat "$E2E/err")"
+mv "$E2E/work/repo_list.json" "$E2E/data/"
+
+# backup: what could not be saved is retried, and never passes for complete.
+echo '{"full_name":"me/b"}' > "$E2E/data/repos_me_b.json"
+for a in issues pulls issues_comments pulls_comments labels milestones; do echo '[]' > "$E2E/data/repos_me_b_${a}.json"; done
+echo '[{"tag_name":"v1","assets":[{"id":7,"name":"tool.bin","size":7},{"id":8,"name":"short.bin","size":999}]}]' > "$E2E/data/repos_me_b_releases.json"
+echo '"other"' > "$E2E/data/repos_me_b_releases_assets_8.json"
+e2e backup --repo me/b --no-git --out bk
+e2e backup --verify bk
+assert_eq "backup --verify passes a complete backup" "0" "$rc"
+e2e backup --repo me/b --assets --no-git --out bk --resume
+assert_match "backup --resume goes back for assets it was not asked for before" "PARTIAL.*me/b" "$output"
+assert_eq "a download that stops short is not kept" "" "$(ls -A "$E2E/work/bk/me/b/releases/v1")"
+e2e backup --verify bk
+assert_eq "backup --verify refuses a backup without its assets" "exit 2, me/b (assets)" "exit ${rc}, $(printf '%s\n' "$output" | sed -n 's/^ *INCOMPLETE //p')"
+echo '"asset"' > "$E2E/data/repos_me_b_releases_assets_7.json"
+echo '[{"tag_name":"v1","assets":[{"id":7,"name":"tool.bin","size":8}]}]' > "$E2E/data/repos_me_b_releases.json"
+e2e backup --repo me/b --assets --no-git --out bk --resume
+assert_match "backup --resume retries them" "OK.*me/b" "$output"
+e2e backup --verify bk
+assert_eq "backup --verify then passes" "0" "$rc"
+e2e backup --repo me/b --assets --no-git --out bk --resume
+assert_match "and --resume has nothing left to do" "SKIP.*me/b" "$output"
+echo changed > "$E2E/work/bk/me/b/releases/v1/tool.bin"
+e2e backup --verify bk
+assert_match "backup --verify covers the assets" "MISMATCH .*tool.bin" "$output"
+# A journal written before assets were tracked calls that repository done.
+echo '{"nwo":"me/b","status":"ok","backed_up_at":"x","files":[],"artifacts":{}}' > "$E2E/work/bk/.repos.jsonl"
+rm "$E2E/work/bk/me/b/releases/v1/tool.bin"
+e2e backup --repo me/b --assets --no-git --out bk --resume
+assert_eq "an old journal does not hide missing assets" "\"asset\"" "$(cat "$E2E/work/bk/me/b/releases/v1/tool.bin")"
+# A feature turned off (410) is not a failure.
+rm "$E2E/data/repos_me_b_issues.json"
+E2E_FAIL='GET repos/me/b/issues[?]' E2E_ERROR='Issues are disabled for this repo (HTTP 410)'; export E2E_FAIL E2E_ERROR
+e2e backup --repo me/b --no-git --out bk2
+assert_match "a disabled feature leaves a backup complete" "OK.*me/b" "$output"
+unset E2E_FAIL E2E_ERROR
+echo '[]' > "$E2E/data/repos_me_b_issues.json"
+# Git data: a failed clone keeps the previous copy, bundle or mirror.
+e2e backup --repo me/b --no-metadata --mirror --out bk3
+echo first > "$E2E/work/bk3/me/b/repo.git/HEAD"
+E2E_FAIL='^repo clone'; export E2E_FAIL
+e2e backup --repo me/b --no-metadata --mirror --out bk3
+unset E2E_FAIL
+assert_eq "a failed mirror keeps the previous one" "exit 2, first, repo.git" "exit ${rc}, $(cat "$E2E/work/bk3/me/b/repo.git/HEAD"), $(ls -A "$E2E/work/bk3/me/b")"
+e2e backup --repo me/b --no-metadata --mirror --out bk3
+assert_eq "a new mirror replaces it" "exit 0, ref, repo.git" "exit ${rc}, $(cat "$E2E/work/bk3/me/b/repo.git/HEAD"), $(ls -A "$E2E/work/bk3/me/b")"
+echo '[{"id":"g1"}]' > "$E2E/data/gists.json"
+export E2E_GIT_FAIL='gist.github.com'
+e2e backup --repo me/b --no-git --gists --out bk4
+e2e backup --verify bk4
+assert_eq "backup --verify reports gists that were not saved" "exit 2, gists (1 not saved)" "exit ${rc}, $(printf '%s\n' "$output" | sed -n 's/^ *INCOMPLETE //p')"
+unset E2E_GIT_FAIL
+e2e backup --repo me/b --no-git --gists --resume --out bk4
+e2e backup --verify bk4
+assert_eq "a resumed run saves them" "exit 0, gist.bundle" "exit ${rc}, $(ls -A "$E2E/work/bk4/gists/g1")"
+
+# Every run cleans up behind itself.
+assert_eq "no temporary file is left behind" "" "$(ls -A "$E2E/tmp")"
+
 rm -rf "$E2E"
 echo ""
 
@@ -1446,7 +1677,7 @@ assert_eq "SKILL.md description stays under 400 characters" "yes" "$([ "$desc_le
 # New commands must not install their own EXIT trap: it would replace the
 # global tmp_cleanup one and leak every file allocated through tmp_new.
 own_traps=$(grep -c "trap .* EXIT" "$SCRIPT_PATH" || true)
-assert_eq "EXIT traps stay at the documented count" "6" "$own_traps"
+assert_eq "a single EXIT trap" "1" "$own_traps"
 
 echo ""
 
