@@ -897,6 +897,9 @@ assert_eq "SAML clone error is named" "SAML SSO not authorized for this org" \
 assert_eq "missing repo is named" "not found or no access" "$(cmd_download_git_reason "remote: Repository not found.")"
 assert_eq "prompt refused is an auth failure" "authentication failed" \
   "$(cmd_download_git_reason "fatal: could not read Username for 'https://github.com': terminal prompts disabled")"
+# A git with translations says "Échec d'authentification", which no pattern knows.
+assert_eq "git is run in English, whatever the user's language" "C" \
+  "$(git() { printf '%s' "$LC_ALL"; }; export LC_ALL=fr_FR.UTF-8; cmd_download_git fetch)"
 # Orphans: what is on disk but no longer listed, never .part or wikis.
 odir=$(mktemp -d)
 mkdir -p "$odir/acme/api.git" "$odir/acme/Gone.git" "$odir/acme/half.git.part" "$odir/acme/api.wiki.git" \

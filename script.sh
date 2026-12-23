@@ -10775,9 +10775,10 @@ cmd_download_orphans() {
 # so the next run's fetch would fail on a private repo unless the user ran
 # `gh auth setup-git`, and its origin may be SSH. Here every clone and fetch
 # goes over HTTPS with the gh token. GIT_TERMINAL_PROMPT=0: a missing wiki or a
-# revoked token must fail, not hang a cron run on a password prompt.
+# revoked token must fail, not hang a cron run on a password prompt. LC_ALL=C:
+# cmd_download_git_reason reads git's messages, which git translates.
 cmd_download_git() {
-  GIT_TERMINAL_PROMPT=0 git \
+  LC_ALL=C GIT_TERMINAL_PROMPT=0 git \
     -c credential.https://github.com.helper= \
     -c 'credential.https://github.com.helper=!gh auth git-credential' "$@"
 }
