@@ -8513,7 +8513,8 @@ ${BOLD}EXAMPLES${NC}
 ${BOLD}NOTE${NC}
   GitHub only keeps 14 days of traffic data, so the point of this command is
   to build your own history: --append writes only (date, repo) pairs the file
-  does not already have, which makes repeated runs idempotent.
+  does not already have, which makes repeated runs idempotent. The current day
+  (UTC), or week with --per week, is left for a later run: it is not over.
 
   These endpoints require push access, so repos you do not own are skipped.
 EOF
@@ -8612,6 +8613,15 @@ cmd_traffic_main() {
   if [ "$TRAFFIC_FORMAT" != "text" ]; then
     local rows
     rows=$(awk -F'\t' 'BEGIN {print "["} {printf "%s{\"date\":\"%s\",\"repo\":\"%s\",\"views\":%s,\"unique_views\":%s,\"clones\":%s,\"unique_clones\":%s}", (NR>1?",":""), $2, $1, $3, $4, $5, $6} END {print "]"}' "$daily_file" | jq -c 'sort_by(.date, .repo)')
+
+    # A row is written once: the current day, or week, would keep the counts it
+    # had at the time of this run.
+    if $TRAFFIC_APPEND; then
+      local unfinished=0
+      if [ "$TRAFFIC_PER" = "week" ]; then unfinished=6; fi
+      unfinished=$(cutoff_date "$unfinished" days)
+      rows=$(printf '%s' "$rows" | jq -c --arg d "${unfinished%%T*}" 'map(select(.date < $d))')
+    fi
 
     if $TRAFFIC_APPEND && [ -f "$TRAFFIC_OUT" ]; then
       local keys new_rows

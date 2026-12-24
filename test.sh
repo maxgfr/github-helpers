@@ -1598,6 +1598,16 @@ echo '{"total_count":4,"incomplete_results":false}' > "$E2E/data/search_issues.j
 assert_eq "activity-report is silent about a complete search" "incomplete_results,false|" "$(report --format csv | tail -n 1)|$(cat "$E2E/err")"
 mv "$E2E/work/repo_list.json" "$E2E/data/"
 
+# traffic: a day is recorded once, so only when it is over.
+traffic_days() { jq -n --arg k "$1" '[range(9; -1; -1) | (now - . * 86400) | strftime("%Y-%m-%dT00:00:00Z")] | {($k): map({timestamp: ., count: 1, uniques: 1})}'; }
+traffic_days views > "$E2E/data/repos_me_r0_traffic_views.json"; traffic_days clones > "$E2E/data/repos_me_r0_traffic_clones.json"
+e2e traffic --repo me/r0 --format csv --out traffic.csv --append
+assert_eq "traffic --append leaves out the current day" "9 rows, 0 today" \
+  "$(($(count_lines "$E2E/work/traffic.csv") - 1)) rows, $(grep -c "$(date -u +%Y-%m-%d)" "$E2E/work/traffic.csv" || true) today"
+sed -i.bak '$d' "$E2E/work/traffic.csv"
+e2e traffic --repo me/r0 --format csv --out traffic.csv --append
+assert_match "traffic --append adds a day once it is over" "Appended 1 new" "$output"
+
 # backup: what could not be saved is retried, and never passes for complete.
 echo '{"full_name":"me/b"}' > "$E2E/data/repos_me_b.json"
 for a in issues pulls issues_comments pulls_comments labels milestones; do echo '[]' > "$E2E/data/repos_me_b_${a}.json"; done

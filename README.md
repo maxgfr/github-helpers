@@ -729,7 +729,7 @@ github-helpers traffic --format csv --out traffic.csv --append
 | `--top N` | Only the top N repos |
 | `--paths` / `--referrers` | Most visited paths, top referring sites |
 | `--format text\|json\|csv\|md`, `--out FILE` | Export |
-| `--append` | Append only new `(date, repo)` rows — idempotent |
+| `--append` | Append only new `(date, repo)` rows — idempotent; the day (or week) in progress waits for a later run |
 
 These endpoints need push access, so repos you do not own are skipped.
 
