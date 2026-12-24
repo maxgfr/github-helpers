@@ -1751,6 +1751,21 @@ e2e license-check --add --template X -y
 assert_eq "license-check refuses a template it cannot fill" "0 writes, exit 1" "${writes} writes, exit ${rc}"
 mv "$E2E/work/repo_list.json" "$E2E/data/repo_list.json"
 
+# The gists follow the same rule.
+echo '[{"id":"g1"}]' > "$E2E/data/gists.json"
+e2e backup --repo me/b --no-git --gists --out bk11
+echo old > "$E2E/work/bk11/gists/g1/gist.bundle"
+export E2E_GIT_FAIL='gist.github.com'
+e2e backup --repo me/b --no-git --gists --out bk11
+e2e backup --repo me/b --no-git --gists --out bk11 --resume
+e2e backup --verify bk11
+assert_eq "backup --resume does not take the previous copy of a gist for a refreshed one" "exit 2, gists (1 not saved)" \
+  "exit ${rc}, $(printf '%s\n' "$output" | sed -n 's/^ *INCOMPLETE //p')"
+unset E2E_GIT_FAIL
+e2e backup --repo me/b --no-git --gists --out bk11 --resume
+assert_eq "backup --resume then refreshes the gist" "0, gist.bundle" \
+  "$(grep -c old "$E2E/work/bk11/gists/g1/gist.bundle" || true), $(ls -A "$E2E/work/bk11/gists/g1")"
+
 # Every run cleans up behind itself.
 assert_eq "no temporary file is left behind" "" "$(ls -A "$E2E/tmp")"
 

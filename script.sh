@@ -10579,7 +10579,7 @@ cmd_backup_main() {
   if $BACKUP_GISTS; then
     echo ""
     echo -e "${DIM}Backing up gists...${NC}"
-    local gists gid grc
+    local gists gid gdir grc
     if gists=$(gh_paginate "gists" "gists?per_page=100"); then
       mkdir -p "${BACKUP_OUT}/gists"
       printf '%s' "$gists" | jq '.' > "${BACKUP_OUT}/gists/index.json.part" \
@@ -10587,12 +10587,16 @@ cmd_backup_main() {
       while IFS= read -r gid; do
         [ -z "$gid" ] && continue
         grc=0
-        if ! $BACKUP_RESUME || [ ! -f "${BACKUP_OUT}/gists/${gid}/gist.bundle" ]; then
-          backup_bundle "https://gist.github.com/${gid}.git" "${BACKUP_OUT}/gists/${gid}/gist.bundle" || grc=$?
+        gdir="${BACKUP_OUT}/gists/${gid}"
+        # .stale: the last run failed to replace the copy that is there.
+        if ! $BACKUP_RESUME || [ ! -f "${gdir}/gist.bundle" ] || [ -f "${gdir}/.stale" ]; then
+          backup_bundle "https://gist.github.com/${gid}.git" "${gdir}/gist.bundle" || grc=$?
         fi
         if [ "$grc" -eq 0 ]; then
+          rm -f "${gdir}/.stale"
           n_gists=$((n_gists + 1))
         else
+          if [ -f "${gdir}/gist.bundle" ]; then touch "${gdir}/.stale"; fi
           n_gists_failed=$((n_gists_failed + 1))
           skip_note "gist ${gid}" "clone failed"
         fi
