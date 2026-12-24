@@ -9063,15 +9063,23 @@ cmd_invite_cleanup_main() {
   if [ "$INVITE_DIRECTION" = "incoming" ]; then
     local repo_inv org_inv
     repo_inv=$(gh_paginate "repository invitations" "user/repository_invitations?per_page=100") || repo_inv='[]'
-    printf '%s' "$repo_inv" | jq -r --arg cutoff "$cutoff" --arg repo "$INVITE_REPO" '
+    printf '%s' "$repo_inv" | jq -r --arg cutoff "$cutoff" --arg repo "$INVITE_REPO" --arg org "$INVITE_ORG" '
       .[] | select($cutoff == "" or .created_at < $cutoff)
-          | select($repo == "" or .repository.full_name == $repo)
+          | select(if $repo != "" then .repository.full_name == $repo
+                   else $org == "" or (.repository.full_name | ascii_downcase | startswith(($org | ascii_downcase) + "/")) end)
           | ["repo", (.id|tostring), .repository.full_name, (.inviter.login // "?"),
              (.permissions // "?"), .created_at, (if .expired then "expired" else "" end)] | @tsv' >> "$items"
 
-    org_inv=$(gh_paginate "org memberships" "user/memberships/orgs?state=pending&per_page=100") || org_inv='[]'
-    printf '%s' "$org_inv" | jq -r '
+    # GitHub gives no date for these: --older-than cannot tell, and leaves them.
+    org_inv='[]'
+    if [ -n "$cutoff" ]; then
+      warn "invite-cleanup: organization invitations have no date, --older-than leaves them out"
+    elif [ -z "$INVITE_REPO" ] || [ -n "$INVITE_ORG" ]; then
+      org_inv=$(gh_paginate "org memberships" "user/memberships/orgs?state=pending&per_page=100") || org_inv='[]'
+    fi
+    printf '%s' "$org_inv" | jq -r --arg org "$INVITE_ORG" '
       .[] | select(.state == "pending")
+          | select($org == "" or (.organization.login | ascii_downcase) == ($org | ascii_downcase))
           | ["org", .organization.login, .organization.login, "-", (.role // "member"), "", ""] | @tsv' >> "$items"
   else
     if [ -n "$INVITE_ORG" ]; then

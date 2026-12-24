@@ -1518,6 +1518,17 @@ assert_eq "follow-audit --from refuses filters it would ignore" "0 writes, exit 
 e2e gist --from gists.txt --empty -y
 assert_eq "gist --from refuses filters it would ignore" "0 writes, exit 1" "${writes} writes, exit ${rc}"
 
+# invite-cleanup: --repo, --org and --older-than narrow what is accepted.
+jq -n --arg d "$old" '[{id: 1, repository: {full_name: "friend/project"}, inviter: {login: "friend"}, permissions: "write", created_at: $d},
+  {id: 2, repository: {full_name: "Team/tool"}, inviter: {login: "boss"}, permissions: "write", created_at: $d}]' > "$E2E/data/user_repository_invitations.json"
+echo '[{"state":"pending","role":"member","organization":{"login":"team"}},{"state":"pending","role":"member","organization":{"login":"stranger"}}]' \
+  > "$E2E/data/user_memberships_orgs.json"
+invites_accepted() { e2e invite-cleanup --accept -y "$@"; paste -sd, - < "$E2E/log"; }
+assert_eq "invite-cleanup --repo accepts that repository only" "PATCH user/repository_invitations/1" "$(invites_accepted --repo friend/project)"
+assert_eq "invite-cleanup --org accepts that organization only" "PATCH user/repository_invitations/2,PATCH user/memberships/orgs/team" "$(invites_accepted --org team)"
+assert_eq "invite-cleanup --older-than leaves an invitation without a date" "PATCH user/repository_invitations/1,PATCH user/repository_invitations/2" "$(invites_accepted --older-than 30)"
+assert_eq "invite-cleanup without a filter accepts them all" "4" "$(invites_accepted | tr , '\n' | wc -l | tr -d ' ')"
+
 # cleanup-forks --no-verify: shown, counted and deleted are the same list.
 printf '# a comment\nme/a  # note\n\nme/b\n' > "$E2E/work/forks.txt"
 e2e cleanup-forks --from forks.txt --no-verify -y
