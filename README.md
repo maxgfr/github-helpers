@@ -943,7 +943,7 @@ github-helpers clone-org --org my-company --dir ~/projects --pull
 | `--org NAME` / `--user NAME` | Target (one required) |
 | `--dir PATH` | Clone destination (default: `.`) |
 | `--ssh` | Clone via SSH instead of HTTPS |
-| `--pull` | Pull existing repos instead of skipping |
+| `--pull` | Pull existing repos instead of skipping (fast-forward only: a checkout with local commits, or local changes in the way, is reported and left as it is) |
 | `--archived` / `--not-archived` | Filter by archive status |
 | `--fork` / `--source` | Filter by fork status |
 | `--visibility TYPE` | `public`, `private`, or `internal` |

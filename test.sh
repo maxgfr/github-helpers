@@ -1766,6 +1766,24 @@ e2e backup --repo me/b --no-git --gists --out bk11 --resume
 assert_eq "backup --resume then refreshes the gist" "0, gist.bundle" \
   "$(grep -c old "$E2E/work/bk11/gists/g1/gist.bundle" || true), $(ls -A "$E2E/work/bk11/gists/g1")"
 
+# clone-org --pull never touches the repository around a plain directory, and
+# says what keeps a checkout from being updated.
+cp "$E2E/data/repo_list.json" "$E2E/work/repo_list.json"
+jq 'map(.sshUrl = "git@github.com:\(.nameWithOwner).git")' "$E2E/work/repo_list.json" > "$E2E/data/repo_list.json"
+mkdir -p "$E2E/work/repos/r0/.git" "$E2E/work/repos/r1"
+e2e clone-org --user me --dir repos --pull -y
+assert_match "clone-org --pull updates a checkout" "PULLED +me/r0" "$output"
+assert_match "clone-org --pull leaves a plain directory alone" "FAILED +me/r1 \(not a git checkout" "$output"
+rmdir "$E2E/work/repos/r1"
+E2E_GIT_FAIL='^pull' E2E_GIT_ERROR='error: Your local changes to the following files would be overwritten by merge:'; export E2E_GIT_FAIL E2E_GIT_ERROR
+e2e clone-org --user me --dir repos --pull -y
+assert_match "clone-org --pull says that local changes are in the way" "FAILED +me/r0 \(local changes" "$output"
+E2E_GIT_ERROR='fatal: Not possible to fast-forward, aborting.'
+e2e clone-org --user me --dir repos --pull -y
+assert_match "clone-org --pull says that there are local commits" "FAILED +me/r0 \(local commits" "$output"
+unset E2E_GIT_FAIL E2E_GIT_ERROR
+mv "$E2E/work/repo_list.json" "$E2E/data/repo_list.json"
+
 # Every run cleans up behind itself.
 assert_eq "no temporary file is left behind" "" "$(ls -A "$E2E/tmp")"
 

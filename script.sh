@@ -1419,12 +1419,22 @@ cmd_clone_org_main() {
 
     if [ -d "$target_dir" ]; then
       if $CLONE_ORG_PULL; then
-        if git -C "$target_dir" pull --ff-only --quiet 2>/dev/null; then
+        # In a plain directory git would pull the repository that contains it.
+        # Fast-forward only, no autostash: local work stays as it is.
+        local pull_err="not a git checkout"
+        if [ -e "${target_dir}/.git" ] \
+           && pull_err=$(LC_ALL=C git -C "$target_dir" -c merge.autoStash=false pull --ff-only --quiet 2>&1 >/dev/null </dev/null); then
           pulled=$((pulled + 1))
           echo -e "  ${prefix} ${CYAN}PULLED${NC}  ${nwo}"
         else
+          case "$pull_err" in
+            *"would be overwritten"*) pull_err="local changes in the way" ;;
+            *"fast-forward"*)         pull_err="local commits" ;;
+            "not a git checkout")     ;;
+            *)                        pull_err="pull" ;;
+          esac
           failed=$((failed + 1))
-          echo -e "  ${prefix} ${RED}FAILED${NC}  ${nwo} (pull)"
+          echo -e "  ${prefix} ${RED}FAILED${NC}  ${nwo} (${pull_err}, left as it is)"
         fi
       else
         skip=$((skip + 1))
