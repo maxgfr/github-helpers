@@ -1186,7 +1186,7 @@ fi
 case "$1" in
   clone)
     for last in "$@"; do :; done
-    case "$*" in *.wiki.git*) echo "remote: Repository not found." >&2; exit 128 ;; esac
+    case "${E2E_WIKI:-$*}" in *.wiki.git*) echo "remote: Repository not found." >&2; exit 128 ;; esac
     mkdir -p "$last" && echo ref > "$last/HEAD" ;;
   for-each-ref) echo "abc refs/heads/main" ;;
   bundle) cd "$dir" && echo "bundle of $dir" > "$3" ;;
@@ -1620,6 +1620,14 @@ assert_eq "a resumed run saves them" "exit 0, gist.bundle" "exit ${rc}, $(ls -A 
 # A relative --out, the default, is not looked up inside the clone.
 e2e backup --repo me/b --no-metadata --out bk5
 assert_eq "backup saves the git history in a relative directory" "exit 0, repo.bundle" "exit ${rc}, $(ls -A "$E2E/work/bk5/me/b")"
+
+# Without --resume, everything is saved again.
+export E2E_WIKI=yes
+e2e backup --repo me/b --no-metadata --gists --out bk6
+echo old > "$E2E/work/bk6/me/b/wiki.bundle"; echo old > "$E2E/work/bk6/gists/g1/gist.bundle"
+e2e backup --repo me/b --no-metadata --gists --out bk6
+assert_eq "a new backup refreshes the wiki and the gists" "0" "$(cat "$E2E/work/bk6/me/b/wiki.bundle" "$E2E/work/bk6/gists/g1/gist.bundle" | grep -c old || true)"
+unset E2E_WIKI
 
 # Every run cleans up behind itself.
 assert_eq "no temporary file is left behind" "" "$(ls -A "$E2E/tmp")"

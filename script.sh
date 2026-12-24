@@ -10333,7 +10333,7 @@ cmd_backup_one() {
     # GitHub answers "not found" when there is none.
     # gh repo clone cannot take the .wiki suffix, so this one uses git directly.
     brc=0
-    if [ ! -f "${dir}/wiki.bundle" ]; then
+    if ! $BACKUP_RESUME || [ ! -f "${dir}/wiki.bundle" ]; then
       backup_bundle "https://github.com/${nwo}.wiki.git" "${dir}/wiki.bundle" || brc=$?
       case "$brc" in
         0) ok=$((ok + 1)) ;;
@@ -10492,7 +10492,7 @@ cmd_backup_main() {
       while IFS= read -r gid; do
         [ -z "$gid" ] && continue
         grc=0
-        if [ ! -f "${BACKUP_OUT}/gists/${gid}/gist.bundle" ]; then
+        if ! $BACKUP_RESUME || [ ! -f "${BACKUP_OUT}/gists/${gid}/gist.bundle" ]; then
           backup_bundle "https://gist.github.com/${gid}.git" "${BACKUP_OUT}/gists/${gid}/gist.bundle" || grc=$?
         fi
         if [ "$grc" -eq 0 ]; then
