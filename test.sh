@@ -1189,7 +1189,7 @@ case "$1" in
     case "$*" in *.wiki.git*) echo "remote: Repository not found." >&2; exit 128 ;; esac
     mkdir -p "$last" && echo ref > "$last/HEAD" ;;
   for-each-ref) echo "abc refs/heads/main" ;;
-  bundle) echo "bundle of $dir" > "$3" ;;
+  bundle) cd "$dir" && echo "bundle of $dir" > "$3" ;;
   push) echo "git $*" >> "$E2E/log" ;;
 esac
 FAKE_GIT
@@ -1616,6 +1616,10 @@ unset E2E_GIT_FAIL
 e2e backup --repo me/b --no-git --gists --resume --out bk4
 e2e backup --verify bk4
 assert_eq "a resumed run saves them" "exit 0, gist.bundle" "exit ${rc}, $(ls -A "$E2E/work/bk4/gists/g1")"
+
+# A relative --out, the default, is not looked up inside the clone.
+e2e backup --repo me/b --no-metadata --out bk5
+assert_eq "backup saves the git history in a relative directory" "exit 0, repo.bundle" "exit ${rc}, $(ls -A "$E2E/work/bk5/me/b")"
 
 # Every run cleans up behind itself.
 assert_eq "no temporary file is left behind" "" "$(ls -A "$E2E/tmp")"

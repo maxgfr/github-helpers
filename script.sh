@@ -630,7 +630,10 @@ git_bundle_from_mirror() {
   if [ "$(git -C "$1" for-each-ref --count=1 | wc -l | tr -d ' ')" -eq 0 ]; then
     return 2
   fi
-  git -C "$1" bundle create "$2" --all HEAD >/dev/null 2>&1
+  # Git runs in the mirror: a relative destination would be looked up there.
+  local dest="$2"
+  case "$dest" in /*) ;; *) dest="${PWD}/${dest}" ;; esac
+  git -C "$1" bundle create "$dest" --all HEAD >/dev/null 2>&1
 }
 
 sha256_of() {
