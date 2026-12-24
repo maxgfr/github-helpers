@@ -1733,6 +1733,24 @@ e2e dependabot-enable -y
 assert_eq "dependabot-enable adds nothing beside a dependabot.yaml" "PUT repos/me/r1/contents/.github/dependabot.yml" "$(cat "$E2E/log")"
 rm "$E2E/data/repos_me_r0_contents_.github_dependabot.yaml.json"
 
+# A license names its owner and its year, as the button on GitHub does.
+cp "$E2E/data/repo_list.json" "$E2E/work/repo_list.json"
+jq 'map(.licenseInfo = null)' "$E2E/work/repo_list.json" > "$E2E/data/repo_list.json"
+echo '{"login":"me","name":"Me & \\1 Co"}' > "$E2E/data/users_me.json"
+echo '{"body":"Copyright (c) [year] [fullname]\n[project] [projecturl]\nThe rest\n"}' > "$E2E/data/licenses_X.json"
+e2e license-check --add --template X -y
+assert_eq "license-check fills the placeholders" \
+  "Copyright (c) $(date +%Y) Me & \\1 Co|r0 https://github.com/me/r0|The rest" \
+  "$(sed -n 's/^content=//p' "$E2E/fields" | head -n 1 | jq -Rr '@base64d' | paste -sd'|' -)"
+echo '{"login":"me","name":null}' > "$E2E/data/users_me.json"
+e2e license-check --add --template X -y
+assert_match "license-check signs with the login when there is no name" "[0-9]{4} me\$" \
+  "$(sed -n 's/^content=//p' "$E2E/fields" | head -n 1 | jq -Rr '@base64d' | head -n 1)"
+echo '{"body":"Copyright (c) [year] [fullname] ([email])\n"}' > "$E2E/data/licenses_X.json"
+e2e license-check --add --template X -y
+assert_eq "license-check refuses a template it cannot fill" "0 writes, exit 1" "${writes} writes, exit ${rc}"
+mv "$E2E/work/repo_list.json" "$E2E/data/repo_list.json"
+
 # Every run cleans up behind itself.
 assert_eq "no temporary file is left behind" "" "$(ls -A "$E2E/tmp")"
 

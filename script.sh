@@ -4570,6 +4570,18 @@ cmd_license_check_main() {
     die "License template '${LICENSE_CHECK_TEMPLATE}' returned empty body."
   fi
 
+  # GitHub sends the template with its placeholders: fill them, or refuse. What
+  # is between brackets in the instructions at the end of some texts stays.
+  local holder
+  holder=$(gh api "users/${LICENSE_CHECK_TARGET}" --jq '.name // .login' 2>/dev/null) || holder=""
+  license_body=$(jq -rn --arg body "$license_body" --arg year "$(date +%Y)" \
+    --arg holder "${holder:-$LICENSE_CHECK_TARGET}" '
+    $body | split("[year]") | join($year) | split("[fullname]") | join($holder)')
+  case "$license_body" in
+    *"[email]"*|*"[login]"*|*"[description]"*)
+      die "License template '${LICENSE_CHECK_TEMPLATE}' needs details this command does not have: add it from GitHub." ;;
+  esac
+
   # Get list of repos missing licenses
   local missing_repos
   missing_repos=$(echo "$repos_json" | jq -r '.[] | select(.licenseInfo.name == null or .licenseInfo.name == "") | .nameWithOwner')
@@ -4591,11 +4603,12 @@ cmd_license_check_main() {
   fi
 
   local encoded_body
-  encoded_body=$(echo -n "$license_body" | base64 | tr -d '\n')
-
   local success=0 fail=0
   while IFS= read -r nwo; do
     [ -z "$nwo" ] && continue
+    encoded_body=$(jq -jn --arg body "$license_body" --arg nwo "$nwo" '
+      $body | split("[projecturl]") | join("https://github.com/" + $nwo)
+      | split("[project]") | join($nwo | split("/")[1])' | base64 | tr -d '\n')
     if gh api -X PUT "repos/${nwo}/contents/LICENSE" \
       -f message="Add ${LICENSE_CHECK_TEMPLATE} license" \
       -f content="$encoded_body" &>/dev/null; then
