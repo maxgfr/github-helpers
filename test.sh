@@ -1401,6 +1401,9 @@ echo '[{"id":1}]' > "$E2E/data/orgs_team_packages_container_app_versions.json"
 e2e packages --org team --type container --orphaned --delete --dry-run
 run_printed packages -y
 assert_eq "packages --from deletes the package of the listed owner" "DELETE orgs/team/packages/container/app" "$(cat "$E2E/log")"
+e2e packages --org team --type container --mismatch --delete --dry-run
+e2e packages --from packages-delete.txt -y
+assert_eq "a preview without a match leaves no older list to delete" "0" "$writes"
 e2e packages --from packages.txt -y
 assert_eq "packages --from deletes your own through /user" "DELETE user/packages/container/app" "$(cat "$E2E/log")"
 echo "container/app  # an old list" > "$E2E/work/old-packages.txt"

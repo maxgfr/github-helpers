@@ -226,6 +226,12 @@ list_entries() {
   tr -d '\r' < "$1" | sed 's/#.*//' | awk 'NF {print $1}'
 }
 
+# list_none <file> — nothing matched: the list an earlier preview left there is
+# not the result of this one, and --from must not act on it.
+list_none() {
+  if [ -f "$1" ]; then : > "$1"; fi
+}
+
 # ── URLs ─────────────────────────────────────────────────────────────────────
 # redact_url <url> — the URL without its credentials: user:password@, query
 # values and fragment.
@@ -1119,6 +1125,7 @@ cmd_unstar_main() {
   total=$(sort -u "$MATCHFILE" | awk 'NF {n++} END {printf "%d", n + 0}')
 
   if [ "$total" -eq 0 ]; then
+    if $DRY_RUN || $SAVE_LIST; then list_none "$OUT_FILE"; fi
     echo -e "${GREEN}No repos matched your filters. Your stars are clean!${NC}"
     exit 0
   fi
@@ -2024,6 +2031,9 @@ cmd_cleanup_forks_main() {
   local total
   total=$(count_lines "$meta_file")
   if [ "$total" -eq 0 ]; then
+    if [ -z "$CLEANUP_FORKS_FROM" ] && { $DRY_RUN || $CLEANUP_FORKS_SAVE_LIST; } && ! $CLEANUP_FORKS_REPORT; then
+      list_none "$CLEANUP_FORKS_OUT"
+    fi
     echo -e "${GREEN}No forks found.${NC}" >&$out
     print_skips
     exit 0
@@ -3284,6 +3294,7 @@ cmd_cleanup_branches_main() {
   n_kept=$(( $(printf '%s' "$rows" | jq 'length') - n_cand ))
   echo ""
   if [ "$n_cand" -eq 0 ]; then
+    if $DRY_RUN && [ -z "$CLEANUP_BRANCHES_FROM" ]; then list_none "$CLEANUP_BRANCHES_OUT"; fi
     echo -e "${GREEN}Nothing to clean up — no branch is deletable.${NC}"
     [ "$n_kept" -gt 0 ] && echo -e "  ${DIM}${n_kept} branch(es) kept — see github-helpers branches${NC}"
     print_skips
@@ -6537,6 +6548,7 @@ cmd_packages_main() {
       | map(.versions = ($v["\(.type)/\(.name)"] // .versions | tostring))')
   fi
   if [ "$total" -eq 0 ]; then
+    if $PACKAGES_DELETE && { $DRY_RUN || $PACKAGES_SAVE_LIST; }; then list_none "$PACKAGES_OUT"; fi
     echo -e "${GREEN}No packages match.${NC}" >&$out
     print_skips
     exit 0
@@ -8379,6 +8391,7 @@ cmd_gist_main() {
   local total
   total=$(printf '%s' "$rows" | jq 'length')
   if [ "$total" -eq 0 ]; then
+    if $GIST_DELETE && { $DRY_RUN || $GIST_SAVE_LIST; }; then list_none "$GIST_OUT"; fi
     echo -e "${GREEN}No gists match.${NC}" >&$out
     print_skips
     exit 0
@@ -9727,6 +9740,7 @@ cmd_follow_audit_main() {
   local total
   total=$(count_lines "$rows_file")
   if [ "$total" -eq 0 ]; then
+    if $FA_UNFOLLOW && { $DRY_RUN || $FA_SAVE_LIST; }; then list_none "$FA_OUT"; fi
     echo -e "${GREEN}Nothing matches.${NC}" >&$out
     print_skips
     exit 0
