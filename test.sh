@@ -1662,6 +1662,14 @@ e2e backup --verify bk9
 assert_eq "backup --verify reports them once gone" "exit 2, bk9/me/b/repo.git bk9/gists/g1/gist.bundle" \
   "exit ${rc}, $(printf '%s\n' "$output" | sed -n 's/^ *MISSING *//p' | paste -sd' ' -)"
 
+# A checksum file uploaded again has the size of the first one.
+echo '[{"tag_name":"v1","assets":[{"id":7,"name":"sums","size":8}]}]' > "$E2E/data/repos_me_b_releases.json"
+e2e backup --repo me/b --assets --no-git --out bk10
+echo '"ASSET"' > "$E2E/data/repos_me_b_releases_assets_9.json"
+echo '[{"tag_name":"v1","assets":[{"id":9,"name":"sums","size":8}]}]' > "$E2E/data/repos_me_b_releases.json"
+e2e backup --repo me/b --assets --no-git --out bk10
+assert_eq "backup downloads an asset replaced by one of the same size" '"ASSET"' "$(cat "$E2E/work/bk10/me/b/releases/v1/sums")"
+
 # Every run cleans up behind itself.
 assert_eq "no temporary file is left behind" "" "$(ls -A "$E2E/tmp")"
 

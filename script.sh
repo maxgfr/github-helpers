@@ -10264,7 +10264,11 @@ cmd_backup_one() {
 
   # ── Metadata ───────────────────────────────────────────────────────────────
   if $BACKUP_METADATA; then
-    local meta
+    # The assets of the previous list, by id: one uploaded again has a new one.
+    local meta known_assets=""
+    if $BACKUP_ASSETS && [ -f "${dir}/releases.json" ]; then
+      known_assets=$(jq -r '.[].assets[]?.id' "${dir}/releases.json")
+    fi
     if meta=$(gh_api_try "${nwo}:metadata" "repos/${nwo}"); then
       rec=$(backup_save "${dir}/metadata.json" "$(printf '%s' "$meta" | jq '.')") && {
         files="${files}${rec}"$'\n'; ok=$((ok + 1)); }
@@ -10292,8 +10296,8 @@ cmd_backup_one() {
           [ -z "$aurl" ] && continue
           dest="${dir}/releases/${tag}/${aname}"
           mkdir -p "$(dirname "$dest")"
-          # The size tells a finished download, and an asset replaced since.
-          if ! backup_asset_ok "$dest" "$asize"; then
+          # The size tells a finished download, the id an asset replaced since.
+          if ! backup_asset_ok "$dest" "$asize" || ! printf '%s\n' "$known_assets" | grep -qxF "${aurl##*/}"; then
             if gh api -H "Accept: application/octet-stream" "$aurl" > "${dest}.part" 2>/dev/null </dev/null \
                && backup_asset_ok "${dest}.part" "$asize"; then
               mv "${dest}.part" "$dest"
