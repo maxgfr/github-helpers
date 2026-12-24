@@ -1727,6 +1727,12 @@ echo '[{"tag_name":"v1","assets":[{"id":9,"name":"sums","size":8}]}]' > "$E2E/da
 e2e backup --repo me/b --assets --no-git --out bk10
 assert_eq "backup downloads an asset replaced by one of the same size" '"ASSET"' "$(cat "$E2E/work/bk10/me/b/releases/v1/sums")"
 
+# A repository configured with the other extension Dependabot reads has enough.
+echo '{}' > "$E2E/data/repos_me_r0_contents_.github_dependabot.yaml.json"
+e2e dependabot-enable -y
+assert_eq "dependabot-enable adds nothing beside a dependabot.yaml" "PUT repos/me/r1/contents/.github/dependabot.yml" "$(cat "$E2E/log")"
+rm "$E2E/data/repos_me_r0_contents_.github_dependabot.yaml.json"
+
 # Every run cleans up behind itself.
 assert_eq "no temporary file is left behind" "" "$(ls -A "$E2E/tmp")"
 

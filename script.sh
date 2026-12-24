@@ -4757,12 +4757,16 @@ cmd_dependabot_enable_main() {
     nwo=$(echo "$repo" | jq -r '.nameWithOwner')
     lang=$(echo "$repo" | jq -r '.primaryLanguage.name // empty')
 
-    # Check if dependabot.yml already exists
-    local config_rc=0
-    gh_exists "$nwo" "repos/${nwo}/contents/.github/dependabot.yml" </dev/null || config_rc=$?
+    # Check if a configuration already exists, under either name
+    local config_rc config
+    for config in dependabot.yml dependabot.yaml; do
+      config_rc=0
+      gh_exists "$nwo" "repos/${nwo}/contents/.github/${config}" </dev/null || config_rc=$?
+      [ "$config_rc" -eq 1 ] || break
+    done
     if [ "$config_rc" -eq 0 ]; then
       already=$((already + 1))
-      $VERBOSE && echo -e "  ${DIM}SKIP${NC}  ${nwo} ${DIM}(already has dependabot.yml)${NC}"
+      $VERBOSE && echo -e "  ${DIM}SKIP${NC}  ${nwo} ${DIM}(already has ${config})${NC}"
       continue
     fi
     [ "$config_rc" -eq 1 ] || continue
