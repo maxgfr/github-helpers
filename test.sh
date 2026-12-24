@@ -1629,6 +1629,20 @@ e2e backup --repo me/b --no-metadata --gists --out bk6
 assert_eq "a new backup refreshes the wiki and the gists" "0" "$(cat "$E2E/work/bk6/me/b/wiki.bundle" "$E2E/work/bk6/gists/g1/gist.bundle" | grep -c old || true)"
 unset E2E_WIKI
 
+# A refresh that failed is not made up for by the copy it was to replace.
+e2e backup --repo me/b --mirror --out bk7
+E2E_FAIL='^repo clone|GET repos/me/b/labels'; export E2E_FAIL
+e2e backup --repo me/b --mirror --out bk7
+e2e backup --repo me/b --mirror --out bk7 --resume
+unset E2E_FAIL
+assert_match "backup --resume does not take the previous copy for a refreshed one" "PARTIAL.*me/b" "$output"
+e2e backup --verify bk7
+assert_eq "and --verify names what is behind" "exit 2, me/b (labels, git)" "exit ${rc}, $(printf '%s\n' "$output" | sed -n 's/^ *INCOMPLETE //p')"
+e2e backup --repo me/b --mirror --out bk7 --resume
+assert_match "backup --resume then refreshes it" "OK.*me/b" "$output"
+e2e backup --verify bk7
+assert_eq "and the backup is complete" "0" "$rc"
+
 # Every run cleans up behind itself.
 assert_eq "no temporary file is left behind" "" "$(ls -A "$E2E/tmp")"
 

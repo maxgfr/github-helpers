@@ -10204,6 +10204,13 @@ backup_is_done() {
              and ($want.assets == false or $had.assets))' "$2" >/dev/null 2>&1
 }
 
+# backup_was_lost <nwo> <journal> <artifact> — 0 when the repository's last run
+# could not save it: a copy still there is the one of an earlier run.
+backup_was_lost() {
+  jq -Rne --arg nwo "$1" --arg name "$3" '
+    [inputs | fromjson? | objects | select(.nwo == $nwo)] | last | .artifacts[$name].status == "skipped"' "$2" >/dev/null 2>&1
+}
+
 # backup_asset_ok <file> <expected bytes, or nothing> — the asset is there, whole.
 backup_asset_ok() {
   [ -f "$1" ] && { [ -z "$2" ] || [ "$(wc -c < "$1" | tr -d ' ')" = "$2" ]; }
@@ -10215,11 +10222,21 @@ cmd_backup_one() {
   local files="" artifacts="" json rec
   mkdir -p "$dir"
 
+  # What --resume keeps: a complete file, unless the last run failed to refresh it.
+  is_saved() { # <artifact> <path>
+    $BACKUP_RESUME && [ -e "$2" ] && ! backup_was_lost "$nwo" "${root}/.repos.jsonl" "$1"
+  }
+  git_lost() { # <git|wiki> <label> <reason>
+    failed=$((failed + 1))
+    artifacts="${artifacts}$(jq -nc --arg n "$1" '{key:$n, value:{status:"skipped"}}')"$'\n'
+    skip_note "$2" "$3"
+  }
+
   fetch_artifact() { # <name> <api path> [jq filter]
     local name="$1" path="$2" filter="${3:-.}" body dest="${dir}/$1.json"
     # The release list is read again before its assets: one replaced since has
     # another id and size.
-    if $BACKUP_RESUME && [ -f "$dest" ] && ! { $BACKUP_ASSETS && [ "$name" = releases ]; }; then
+    if is_saved "$name" "$dest" && ! { $BACKUP_ASSETS && [ "$name" = releases ]; }; then
       artifacts="${artifacts}$(jq -nc --arg n "$name" '{key:$n, value:{status:"skipped-resume"}}')"$'\n'
       files="${files}$(backup_record "$dest")"$'\n'
       ok=$((ok + 1))
@@ -10303,14 +10320,14 @@ cmd_backup_one() {
   if $BACKUP_GIT; then
     local target="${dir}/repo.bundle" brc=0
     [ "$BACKUP_MODE" = "mirror" ] && target="${dir}/repo.git"
-    if $BACKUP_RESUME && [ -e "$target" ]; then
+    if is_saved git "$target"; then
       ok=$((ok + 1))
     elif [ "$BACKUP_MODE" = "mirror" ]; then
       if part_new "$target" && git_mirror_clone "$nwo" "${PART_DIR}/repo.git" 2>/dev/null \
          && part_install repo.git "$target"; then
         ok=$((ok + 1))
       else
-        failed=$((failed + 1)); skip_note "$nwo" "git mirror failed"
+        git_lost git "$nwo" "git mirror failed"
       fi
       part_drop
     elif part_new "$target" && git_mirror_clone "$nwo" "${PART_DIR}/mirror" 2>/dev/null; then
@@ -10320,12 +10337,12 @@ cmd_backup_one() {
       elif [ "$brc" -eq 2 ]; then
         $VERBOSE && echo -e "      ${DIM}git: empty repository, no bundle${NC}" >&2
       else
-        failed=$((failed + 1)); skip_note "$nwo" "git bundle failed"
+        git_lost git "$nwo" "git bundle failed"
       fi
       part_drop
     else
       part_drop
-      failed=$((failed + 1)); skip_note "$nwo" "git clone failed"
+      git_lost git "$nwo" "git clone failed"
     fi
     [ -f "$target" ] && files="${files}$(backup_record "$target")"$'\n'
 
@@ -10333,11 +10350,11 @@ cmd_backup_one() {
     # GitHub answers "not found" when there is none.
     # gh repo clone cannot take the .wiki suffix, so this one uses git directly.
     brc=0
-    if ! $BACKUP_RESUME || [ ! -f "${dir}/wiki.bundle" ]; then
+    if ! is_saved wiki "${dir}/wiki.bundle"; then
       backup_bundle "https://github.com/${nwo}.wiki.git" "${dir}/wiki.bundle" || brc=$?
       case "$brc" in
         0) ok=$((ok + 1)) ;;
-        1) failed=$((failed + 1)); skip_note "${nwo} (wiki)" "git clone failed" ;;
+        1) git_lost wiki "${nwo} (wiki)" "git clone failed" ;;
       esac
     fi
     [ -f "${dir}/wiki.bundle" ] && files="${files}$(backup_record "${dir}/wiki.bundle")"$'\n'
