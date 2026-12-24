@@ -1525,6 +1525,10 @@ unset E2E_GIT_FAIL
 e2e download --repo me/x --checkout --dir d -y
 assert_eq "download moves a complete clone into place" "x x.part" "$(ls -A "$E2E/work/d/me" | paste -sd' ' -)"
 
+mkdir -p "$E2E/work/d2/me"; echo notes > "$E2E/work/d2/me/x"
+e2e download --repo me/x --checkout --dir d2 -y
+assert_eq "download keeps a file that has the name of a repository" "exit 2, notes" "exit ${rc}, $(cat "$E2E/work/d2/me/x" 2>&1)"
+
 mkdir -p "$E2E/work/m/r0.git"; echo mine > "$E2E/work/m/r0.git/HEAD"
 jq '. + {name: "r0"}' "$E2E/data/repos_me_r0.json" > "$E2E/work/r0.json" && mv "$E2E/work/r0.json" "$E2E/data/repos_me_r0.json"
 E2E_FAIL='^repo clone'; export E2E_FAIL

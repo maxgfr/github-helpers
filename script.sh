@@ -10855,6 +10855,11 @@ cmd_download_one() {
     return 0
   fi
 
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    skip_note "$nwo" "${path} is not a directory, left as it is"
+    return 0
+  fi
+
   # Moved into place on success only: a final directory is a complete one.
   if ! part_new "$path"; then
     skip_note "$nwo" "cannot write in $(dirname "$path")"
