@@ -8068,7 +8068,7 @@ cmd_run_cleanup_main() {
     # created=<DATE is a server-side filter — far cheaper than paging it all in.
     query="per_page=100&exclude_pull_requests=true"
     [ -n "$cutoff" ] && query="${query}&created=%3C${cutoff%%T*}"
-    [ -n "$RUN_CLEANUP_BRANCH" ] && query="${query}&branch=${RUN_CLEANUP_BRANCH}"
+    [ -n "$RUN_CLEANUP_BRANCH" ] && query="${query}&branch=$(jq -rn --arg b "$RUN_CLEANUP_BRANCH" '$b | @uri')"
     runs=$(gh_paginate "$nwo" "repos/${nwo}/actions/runs?${query}" '.workflow_runs[]') || continue
     printf '%s' "$runs" | jq -r \
       --arg repo "$nwo" --arg cutoff "$cutoff" --arg concl "$RUN_CLEANUP_CONCLUSION" \

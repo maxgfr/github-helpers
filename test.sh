@@ -1147,6 +1147,7 @@ if [ "$1" = api ]; then
   if [ -z "$method" ]; then
     if $fields; then method=POST; else method=GET; fi
   fi
+  [[ "$path" != *[?\&]branch=* ]] || echo "$path" >> "$E2E/fields"
   broken "$method $path" && fail "${E2E_ERROR:-Server Error (HTTP 502)}"
   $headers && { echo "X-Oauth-Scopes: repo, delete_repo, read:packages, delete:packages"; exit 0; }
   if [ "$path" = graphql ]; then answer "$jq" < "$E2E/data/graphql.json"; served "$E2E/data/graphql.json"; exit; fi
@@ -1479,6 +1480,10 @@ assert_eq "--limit applies after the archive filter" "1050 me/r100" "$(repos_see
 assert_match "a list cut by GitHub's search is reported" "stops at 1000" "$(LAST=2 repos_seen --no-archived --language Go)"
 assert_match "a list cut by --limit is reported" "limited to 500 repos" "$(LAST=2 repos_seen --no-archived --limit 500)"
 mv "$E2E/work/repo_list.json" "$E2E/data/"
+
+# run-cleanup: "#" ends a URL, and "&" starts another parameter.
+e2e run-cleanup --repo me/r0 --branch 'fix/a&b#12' --conclusion failure --dry-run
+assert_eq "run-cleanup asks for the whole branch name" "branch=fix%2Fa%26b%2312" "$(grep -o 'branch=.*' "$E2E/fields" || true)"
 
 # cleanup-branches: the listed verdict is part of what was approved.
 branch_state() { # <sha> <behindBy> <pr state>
