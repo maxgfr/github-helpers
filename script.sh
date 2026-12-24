@@ -10383,6 +10383,8 @@ cmd_backup_verify() {
   echo -e "  Dir: ${BOLD}${dir}${NC}"
   echo ""
 
+  # The manifest records paths as they were written: the backup may have moved
+  # since, or be read from another working directory.
   local okc=0 missing=0 mismatch=0 path bytes sha actual
   while IFS=$'\t' read -r path bytes sha; do
     [ -z "$path" ] && continue
@@ -10395,7 +10397,8 @@ cmd_backup_verify() {
     fi
     okc=$((okc + 1))
     $VERBOSE && echo -e "  ${GREEN}OK${NC}        ${path}"
-  done < <(jq -r '.repos[]?.files[]? | [.path, (.bytes|tostring), .sha256] | @tsv' "$manifest")
+  done < <(jq -r --arg dir "$dir" '.repos[]? | .nwo as $nwo | .files[]?
+    | [$dir + "/" + $nwo + "/" + (.path | split("/" + $nwo + "/") | last), (.bytes|tostring), .sha256] | @tsv' "$manifest")
 
   # Every recorded file may be right and the backup still lack something: what
   # could not be saved is in the statuses. Manifests of older versions did not

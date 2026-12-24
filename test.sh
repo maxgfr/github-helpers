@@ -1643,6 +1643,16 @@ assert_match "backup --resume then refreshes it" "OK.*me/b" "$output"
 e2e backup --verify bk7
 assert_eq "and the backup is complete" "0" "$rc"
 
+# --verify reads the backup it is given, wherever it is now.
+e2e backup --repo me/b --no-git --out bk8
+mkdir "$E2E/work/moved"; cp -R "$E2E/work/bk8" "$E2E/work/moved/copy"
+echo damaged > "$E2E/work/moved/copy/me/b/issues.json"
+e2e backup --verify moved/copy
+assert_eq "backup --verify sees a damaged copy" "exit 2, moved/copy/me/b/issues.json" "exit ${rc}, $(printf '%s\n' "$output" | sed -n 's/^ *MISMATCH *//p')"
+mv "$E2E/work/bk8" "$E2E/work/moved/bk8"
+e2e backup --verify moved/bk8
+assert_eq "backup --verify passes a backup that moved" "0" "$rc"
+
 # Every run cleans up behind itself.
 assert_eq "no temporary file is left behind" "" "$(ls -A "$E2E/tmp")"
 
