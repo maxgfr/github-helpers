@@ -1534,6 +1534,11 @@ assert_eq "notifications marks a full list in one request" "PUT notifications" "
 jq 'map(. + {mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", title: "Bump a from 1.0.0 to 1.0.1"}) | .[:1]' "$E2E/work/pr_list.json" > "$E2E/data/pr_list.json"
 e2e bulk-merge --repo me/r0 -y
 assert_eq "bulk-merge merges the commit it listed" "pr merge 1 --repo me/r0 --squash --match-head-commit s1" "$(cat "$E2E/log")"
+jq '.[0] as $p | [["BLOCKED", 1], ["BEHIND", 2], ["HAS_HOOKS", 3], ["UNSTABLE", 4]] | map(. as $s | $p | .mergeStateStatus = $s[0] | .number = $s[1])' \
+  "$E2E/data/pr_list.json" > "$E2E/work/states.json" && mv "$E2E/work/states.json" "$E2E/data/pr_list.json"
+e2e bulk-merge --repo me/r0 --no-checks -y
+assert_eq "bulk-merge --no-checks goes past the states it never merges" "3 4, exit 0" \
+  "$(sed 's/^pr merge \([0-9]*\) .*/\1/' "$E2E/log" | paste -sd' ' -), exit ${rc}"
 cp "$E2E/work/pr_list.json" "$E2E/data/pr_list.json"
 
 # download and mirror never remove what they did not create.

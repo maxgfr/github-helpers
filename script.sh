@@ -9979,7 +9979,8 @@ cmd_bulk_merge_main() {
            elif .mergeStateStatus == "CLEAN" then "ok"
            elif .mergeStateStatus == "UNSTABLE" then
              (if $allowUnstable or $noChecks then "ok" else "blocked: UNSTABLE (non-required checks failing)" end)
-           elif $noChecks and (["DIRTY","UNKNOWN"] | index(.mergeStateStatus) | not) then "ok"
+           elif $noChecks and ((.mergeStateStatus // "UNKNOWN") as $s
+                               | ["DIRTY","BLOCKED","BEHIND","UNKNOWN"] | index($s) == null) then "ok"
            else "blocked: " + (.mergeStateStatus // "?") end)})
       | .[] | [$repo, (.number|tostring), .title, .verdict, (.headRefOid // "")] | @tsv' >> "$cand_file"
   done < "$repo_file"
