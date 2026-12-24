@@ -2091,13 +2091,14 @@ cmd_cleanup_forks_main() {
   fi
 
   # ── Candidate list ─────────────────────────────────────────────────────────
-  local cand_file
-  if $DRY_RUN || $CLEANUP_FORKS_SAVE_LIST; then
-    cand_file="$CLEANUP_FORKS_OUT"
-  else
-    cand_file=$(tmp_new)
-  fi
+  # The saved list is a copy: another run may write it while the prompt waits.
+  local cand_file saved_file=""
+  cand_file=$(tmp_new)
   awk -F'\t' '$1=="DELETABLE" {print $2}' "$class_file" | sort -u > "$cand_file"
+  if $DRY_RUN || $CLEANUP_FORKS_SAVE_LIST; then
+    saved_file="$CLEANUP_FORKS_OUT"
+    cp "$cand_file" "$saved_file"
+  fi
 
   local n_cand
   n_cand=$(count_lines "$cand_file")
@@ -2111,7 +2112,7 @@ cmd_cleanup_forks_main() {
   if $DRY_RUN; then
     echo ""
     echo -e "${YELLOW}DRY RUN — no forks were deleted.${NC}"
-    echo -e "List saved to: ${BOLD}${cand_file}${NC}"
+    echo -e "List saved to: ${BOLD}${saved_file}${NC}"
     echo -e "Review it, then run:"
     # --from re-checks every fork with the options of its own run: without the
     # same target and opt-outs it would keep all or part of this list.
@@ -2123,7 +2124,7 @@ cmd_cleanup_forks_main() {
     $CLEANUP_FORKS_DEFAULT_BRANCH_ONLY && again="${again} --default-branch-only"
     $CLEANUP_FORKS_INCLUDE_ARCHIVED    && again="${again} --include-archived"
     $CLEANUP_FORKS_INCLUDE_ORPHANS     && again="${again} --include-orphans"
-    echo -e "  ${BOLD}${again} --from ${cand_file}${NC}"
+    echo -e "  ${BOLD}${again} --from ${saved_file}${NC}"
     print_skips
     exit 0
   fi
@@ -2141,6 +2142,7 @@ cmd_cleanup_forks_main() {
       trimmed=$(tmp_new)
       grep -vxF -f "$orphan_file" "$cand_file" > "$trimmed" || true
       mv "$trimmed" "$cand_file"
+      if [ -n "$saved_file" ]; then cp "$cand_file" "$saved_file"; fi
       n_cand=$(count_lines "$cand_file")
       echo -e "  ${DIM}Orphans excluded — ${n_cand} candidate(s) left.${NC}"
       [ "$n_cand" -eq 0 ] && { echo -e "${GREEN}Nothing left to delete.${NC}"; print_skips; exit 0; }
@@ -2151,6 +2153,9 @@ cmd_cleanup_forks_main() {
   if ! confirm "Delete ${n_cand} fork(s)? This is irreversible and closes any open PR from them."; then
     echo "Cancelled."
     exit 0
+  fi
+  if [ -n "$saved_file" ] && ! cmp -s "$cand_file" "$saved_file"; then
+    die "cleanup-forks: ${saved_file} changed while the prompt waited, nothing was deleted. Run it again with --from ${saved_file}"
   fi
 
   cmd_cleanup_forks_delete "$cand_file"

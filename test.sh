@@ -1356,6 +1356,16 @@ jq -n --arg d "$old" '{data: {repositoryOwner: {repositories: {totalCount: 1, pa
   > "$E2E/data/graphql.json"
 e2e cleanup-forks --dry-run --verbose
 assert_match "cleanup-forks recognizes an orphan" "orphan: upstream unavailable" "$output"
+# The saved list is replaced while the prompt waits.
+jq '.data.f0 = {refs: {totalCount: 1, nodes: [{name: "main", associatedPullRequests: {nodes: []}}]}}' "$E2E/data/graphql.json" > "$E2E/work/probe.json"
+mv "$E2E/work/probe.json" "$E2E/data/graphql.json"
+: > "$E2E/log"
+{ for _ in {1..100}; do [ -s "$E2E/work/review.txt" ] && break; sleep 0.1; done; echo me/other > "$E2E/work/review.txt"; printf 'y\ny\n'; } \
+  | (cd "$E2E/work" && E2E="$E2E" HOME="$E2E/home" TMPDIR="$E2E/tmp" PATH="$E2E/bin:$PATH" "$BASH" "$SCRIPT_PATH" \
+      cleanup-forks --include-orphans --out review.txt) >/dev/null 2>&1 && rc=0 || rc=$?
+assert_eq "cleanup-forks deletes nothing that it did not show" "exit 1: " "exit ${rc}: $(cat "$E2E/log")"
+e2e cleanup-forks --include-orphans --out review.txt -y
+assert_eq "cleanup-forks --out saves the list and deletes it" "repo delete me/orphan --yes, me/orphan" "$(cat "$E2E/log"), $(cat "$E2E/work/review.txt")"
 e2e sync-forks
 assert_match "sync-forks skips a fork without upstream" "me/orphan .no upstream" "$output"
 assert_eq "sync-forks writes nothing for it" "0" "$writes"
