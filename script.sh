@@ -10400,6 +10400,20 @@ cmd_backup_verify() {
   done < <(jq -r --arg dir "$dir" '.repos[]? | .nwo as $nwo | .files[]?
     | [$dir + "/" + $nwo + "/" + (.path | split("/" + $nwo + "/") | last), (.bytes|tostring), .sha256] | @tsv' "$manifest")
 
+  # A mirror is a directory, without a checksum; gists are listed in their index.
+  while IFS= read -r path; do
+    if [ ! -e "${dir}/${path}" ]; then
+      missing=$((missing + 1)); echo -e "  ${RED}MISSING${NC}   ${dir}/${path}"
+    fi
+  done < <(
+    jq -r '.repos[]? | select(.requested.git? == "mirror" and .status == "ok") | .nwo + "/repo.git"' "$manifest"
+    if jq -e '.options.gists == true and (.totals.gists_failed // 0) == 0' "$manifest" >/dev/null; then
+      echo "gists/index.json"
+      if [ -f "${dir}/gists/index.json" ]; then
+        jq -r '.[] | "gists/\(.id)/gist.bundle"' "${dir}/gists/index.json"
+      fi
+    fi)
+
   # Every recorded file may be right and the backup still lack something: what
   # could not be saved is in the statuses. Manifests of older versions did not
   # track release assets at all.

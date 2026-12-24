@@ -1653,6 +1653,15 @@ mv "$E2E/work/bk8" "$E2E/work/moved/bk8"
 e2e backup --verify moved/bk8
 assert_eq "backup --verify passes a backup that moved" "0" "$rc"
 
+# What has no checksum in the manifest has to be there all the same.
+e2e backup --repo me/b --no-metadata --mirror --gists --out bk9
+e2e backup --verify bk9
+assert_eq "backup --verify passes a mirror and gists" "0" "$rc"
+rm -rf "$E2E/work/bk9/me/b/repo.git" "$E2E/work/bk9/gists/g1/gist.bundle"
+e2e backup --verify bk9
+assert_eq "backup --verify reports them once gone" "exit 2, bk9/me/b/repo.git bk9/gists/g1/gist.bundle" \
+  "exit ${rc}, $(printf '%s\n' "$output" | sed -n 's/^ *MISSING *//p' | paste -sd' ' -)"
+
 # Every run cleans up behind itself.
 assert_eq "no temporary file is left behind" "" "$(ls -A "$E2E/tmp")"
 
