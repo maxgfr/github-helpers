@@ -55,6 +55,8 @@ die() {
 
 need_arg() {
   [ -n "${2:-}" ] || die "$1 requires a value"
+  # "--out --dry-run": the file name was forgotten, and --dry-run would be lost.
+  if [[ "$2" =~ ^--[a-z][a-z-]*$ ]]; then die "$1 requires a value, not the option $2"; fi
 }
 
 # gh_is_write <gh args...> — 0 when the call changes something on GitHub.

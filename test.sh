@@ -113,6 +113,12 @@ setup_env
 output=$(need_arg "--flag" "value" 2>&1) && rc=0 || rc=$?
 assert_exit_code "need_arg with value succeeds" 0 $rc
 
+# An option is not a value: "--out --dry-run" would lose the dry run
+output=$(need_arg "--out" "--dry-run" 2>&1) && rc=0 || rc=$?
+assert_exit_code "need_arg refuses an option as value" 1 $rc
+output=$(need_arg "--comment" "-- closing" 2>&1) && rc=0 || rc=$?
+assert_exit_code "need_arg takes a text that starts with dashes" 0 $rc
+
 # need_arg with empty value should fail
 output=$(need_arg "--flag" "" 2>&1) && rc=0 || rc=$?
 assert_exit_code "need_arg with empty string fails" 1 $rc
@@ -1502,6 +1508,9 @@ printf '# a comment\nme/a  # note\n\nme/b\n' > "$E2E/work/forks.txt"
 e2e cleanup-forks --from forks.txt --no-verify -y
 assert_eq "cleanup-forks --no-verify deletes the listed names" "repo delete me/a --yes,repo delete me/b --yes" "$(paste -sd, - < "$E2E/log")"
 assert_match "and shows them" " me/a.* me/b" "$(printf '%s' "$output" | tr '\n' ' ')"
+
+e2e cleanup-forks --from forks.txt --no-verify --out --dry-run -y
+assert_eq "a forgotten file name does not turn a dry run into a deletion" "0 writes, exit 1" "${writes} writes, exit ${rc}"
 
 # notifications: --limit limits what is marked, and so does the listing time.
 jq -n --arg d "$old" '[range(3) | {id: "\(.)", reason: "mention", unread: true, updated_at: $d, subject: {type: "Issue", title: "t"}, repository: {full_name: "me/r"}}]' > "$E2E/data/notifications.json"
